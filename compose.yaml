@@ -2,11 +2,12 @@ name: bowxt
 
 services:
   desktop:
-    image: bowxt:0.4.0
+    image: bowxt:0.5.0
     build:
       context: .
       dockerfile: Dockerfile
       args:
+        WECHAT_URL: https://github.com/trouter-ai/wechat-linux-versions/releases/download/v4.1.1.8/WeChatLinux_4.1.1.8_x86_64.deb
         WECHAT_VERSION: 4.1.1.8
         WECHAT_SHA256: c9765e87ee5133bf4bb50d585c1814fafd995e3fb0da62c5ed07259b43dada7b
         WECOM_CLI_VERSION: 1.1.0

@@ -103,7 +103,10 @@ jobs:
           python tests/ci_simulation_e2e.py http://127.0.0.1:18787
       - name: Show service logs after a failure
         if: failure()
-        run: docker logs --tail 300 bowxt-ci
+        run: |
+          if docker container inspect bowxt-ci >/dev/null 2>&1; then
+            docker logs --tail 300 bowxt-ci
+          fi
       - name: Stop test desktop
         if: always()
         run: docker rm --force bowxt-ci >/dev/null 2>&1 || true

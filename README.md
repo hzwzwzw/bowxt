@@ -28,6 +28,7 @@ HTTP API 和面向 Agent 的 Python 客户端。
 ```bash
 git clone https://github.com/hzwzwzw/bowxt.git
 cd bowxt
+git checkout v0.5.0
 cp .env.example .env
 ./scripts/init.sh
 ```
@@ -45,6 +46,12 @@ cp .env.example .env
 默认数据库模式还需要管理员提供该账号的存储密钥，按下文的[数据库模式配置](#数据库模式配置)
 导入。Git 仓库、镜像和 CI 不包含真实密钥，也不会自动提取密钥。暂未配置时可在 WebIM 选择
 `unread` 或 `polling` 兼容模式；数据库错误不会自动触发 UI 读取。
+
+镜像固定使用微信 4.1.1.8。腾讯 latest 下载地址会被新版本覆盖，因此构建默认使用
+[固定版本归档](https://github.com/trouter-ai/wechat-linux-versions/releases/tag/v4.1.1.8)，
+并继续验证原官方安装包的 SHA-256 和包内版本；校验不符即失败，不会自动升级微信。
+如需使用自有 HTTPS 缓存，可通过 Docker `--build-arg WECHAT_URL=...` 覆盖地址，但同样必须
+匹配固定校验值。生产密钥和登录数据始终独立于镜像保存。
 
 当微信在连续登录一段时间后提供“进入微信”按钮时，Bowxt 默认会在启动阶段自动点击它。该动作
 只点击可见按钮，不会绕过微信风控、手机端设置或确认要求，也不会把点击成功当作登录成功；只有

@@ -18,7 +18,7 @@ if [[ -f "$project_dir/.env" ]]; then
   done < "$project_dir/.env"
 fi
 container_name=bowxt
-image_name=bowxt:0.4.0
+image_name=bowxt:0.5.0
 volume_name=bowxt-home
 context_dir=$project_dir
 vnc_scope=${VNC_SCOPE:-window}

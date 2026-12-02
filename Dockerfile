@@ -1,12 +1,14 @@
 FROM ubuntu@sha256:d78ab76437b1afc5f01e223d6bf0172763f404bb166441328845adbef44518cb
 
 ARG DEBIAN_FRONTEND=noninteractive
-ARG WECHAT_URL=https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb
+# Tencent's unversioned "latest" URL changes in place. This versioned archive
+# must still match the original official package's pinned SHA-256 below.
+ARG WECHAT_URL=https://github.com/trouter-ai/wechat-linux-versions/releases/download/v4.1.1.8/WeChatLinux_4.1.1.8_x86_64.deb
 ARG WECHAT_SHA256=c9765e87ee5133bf4bb50d585c1814fafd995e3fb0da62c5ed07259b43dada7b
 ARG WECHAT_VERSION=4.1.1.8
 ARG WECOM_CLI_VERSION=1.1.0
 ARG WECOM_CLI_SHA256=8da74fecd9b89a92876e72d663dad5e436c771c91bb051d99b2eb63a1d889516
-ARG BOWXT_VERSION=0.4.0
+ARG BOWXT_VERSION=0.5.0
 ARG USER_UID=1000
 ARG USER_GID=1000
 
