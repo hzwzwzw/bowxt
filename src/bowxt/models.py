@@ -12,6 +12,57 @@ class ChatType(str, Enum):
     UNKNOWN = "unknown"
 
 
+class ConversationDomain(str, Enum):
+    """Visible navigation domain for a conversation.
+
+    ``chat_type`` answers contact-vs-group.  This separate value answers which
+    WeChat surface owns the conversation and therefore which navigation path
+    is safe to use.
+    """
+
+    AUTO = "auto"
+    WECHAT = "wechat"
+    WECOM = "wecom"
+    SIMULATION = "simulation"
+
+
+@dataclass(frozen=True, slots=True)
+class ConversationRef:
+    key: str
+    display_name: str
+    domain: ConversationDomain
+    chat_type: ChatType = ChatType.UNKNOWN
+    organization: str | None = None
+
+    @classmethod
+    def wechat(
+        cls, title: str, chat_type: ChatType = ChatType.UNKNOWN
+    ) -> "ConversationRef":
+        clean = " ".join(str(title).split())
+        return cls(clean, clean, ConversationDomain.WECHAT, chat_type)
+
+    @classmethod
+    def wecom(
+        cls,
+        organization: str,
+        title: str,
+        chat_type: ChatType = ChatType.UNKNOWN,
+    ) -> "ConversationRef":
+        clean_org = " ".join(str(organization).split())
+        clean_title = " ".join(str(title).split())
+        if not clean_org:
+            raise ValueError("wecom conversations require an organization")
+        if not clean_title:
+            raise ValueError("wecom conversations require a display name")
+        return cls(
+            f"{clean_org}-{clean_title}",
+            clean_title,
+            ConversationDomain.WECOM,
+            chat_type,
+            clean_org,
+        )
+
+
 class MessageType(str, Enum):
     TEXT = "text"
     IMAGE = "image"
@@ -75,6 +126,9 @@ class Message:
     sender_organization: str | None = None
     timestamp: datetime | None = None
     chat_type: ChatType = ChatType.UNKNOWN
+    chat_domain: ConversationDomain = ConversationDomain.AUTO
+    chat_display_name: str | None = None
+    chat_organization: str | None = None
     is_at_me: bool = False
     bounds: Rect | None = None
     image: MessageImage | None = field(default=None, compare=False, hash=False)

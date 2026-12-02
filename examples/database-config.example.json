@@ -1,0 +1,8 @@
+{
+  "account_root": "/home/wechat/xwechat_files/REPLACE_WITH_ACCOUNT_DIRECTORY",
+  "keys": {
+    "REPLACE_WITH_32_HEX_SALT": "REPLACE_WITH_64_HEX_VALIDATED_DATABASE_KEY"
+  },
+  "image_key_hex": null,
+  "image_xor_key": null
+}

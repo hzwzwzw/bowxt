@@ -1,4 +1,9 @@
 include VALIDATION.md
 include AGENT_API.md
+include DATABASE_BACKEND.md
+include CHANGELOG.md
+recursive-include examples *.json
 recursive-include examples *.py
 recursive-include tests *.py
+prune secrets
+global-exclude *.db *.db-shm *.db-wal database-keys*.json database-cursors*.json *.key *.pem *.log .env .env.*

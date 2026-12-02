@@ -10,3 +10,11 @@ build/
 *.db
 *.db-shm
 *.db-wal
+database-keys*.json
+database-cursors*.json
+secrets/
+*.key
+*.pem
+*.log
+.env.*
+!.env.example

@@ -1,13 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-until [[ -s /run/bowxt/session.env ]] && xdpyinfo -display "${DISPLAY:-:1}" >/dev/null 2>&1; do
+# session.env is written before XFCE has necessarily brought up org.a11y.Bus.
+# Starting WeChat in that gap leaves the process permanently absent from AT-SPI,
+# even though the accessibility bus appears a moment later.  Actively probe the
+# current session bus so the launcher and registry are ready before Qt initializes.
+# Re-source inside the loop as protection against an old session.env left by an
+# abrupt container restart.
+until [[ -s /run/bowxt/session.env ]] \
+  && xdpyinfo -display "${DISPLAY:-:1}" >/dev/null 2>&1 \
+  && source /run/bowxt/session.env \
+  && gdbus call --session \
+    --dest org.a11y.Bus \
+    --object-path /org/a11y/bus \
+    --method org.a11y.Bus.GetAddress >/dev/null 2>&1; do
   sleep 0.25
 done
-# shellcheck disable=SC1091
-source /run/bowxt/session.env
+
 export QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1 NO_AT_BRIDGE=0
 export XMODIFIERS=@im=fcitx GTK_IM_MODULE=fcitx QT_IM_MODULE=fcitx INPUT_METHOD=fcitx
 export LIBGL_ALWAYS_SOFTWARE=1 QT_XCB_GL_INTEGRATION=none
 export QTWEBENGINE_CHROMIUM_FLAGS="--disable-gpu --disable-dev-shm-usage"
+
 exec /usr/bin/wechat

@@ -8,6 +8,8 @@ import mimetypes
 import os
 import queue
 import re
+import signal
+import threading
 import warnings
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
@@ -20,7 +22,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 from .agent_plugins import AgentManager
 from .errors import ServicePaused
-from .models import ChatType, MessageImage
+from .models import ConversationDomain, ConversationRef, ChatType, MessageImage
 from .service import BowxtService
 
 
@@ -202,6 +204,19 @@ class BowxtRequestHandler(BaseHTTPRequestHandler):
                 {"instances": self.server.agent_manager.instances()},
             )
             return
+        if parsed.path == "/api/agent/schedules":
+            query = parse_qs(parsed.query)
+            agent = query.get("agent", [None])[0]
+            schedules = self.server.service.store.list_agent_schedules(agent)
+            self._json(HTTPStatus.OK, {"schedules": [item.as_dict() for item in schedules]})
+            return
+        if parsed.path == "/api/agent/tasks":
+            query = parse_qs(parsed.query)
+            agent = query.get("agent", [None])[0]
+            limit = int(query.get("limit", ["100"])[0])
+            tasks = self.server.service.store.list_agent_tasks(agent, limit=limit)
+            self._json(HTTPStatus.OK, {"tasks": [item.as_dict() for item in tasks]})
+            return
         panel_match = re.fullmatch(
             r"/api/agent/instances/([^/]+)/panels/([^/]+)", parsed.path
         )
@@ -382,9 +397,30 @@ class BowxtRequestHandler(BaseHTTPRequestHandler):
                 return
             body = self._read_json()
             if parsed.path == "/api/chats":
+                domain = ConversationDomain(body.get("domain", "wechat"))
+                name = " ".join(str(body.get("name", "")).split())
+                display_name = body.get("display_name")
+                organization = body.get("organization")
+                if domain is ConversationDomain.WECOM:
+                    clean_organization = " ".join(str(organization or "").split())
+                    visible_name = " ".join(str(display_name or name).split())
+                    prefix = f"{clean_organization}-"
+                    if clean_organization and visible_name.startswith(prefix):
+                        visible_name = visible_name[len(prefix):].strip()
+                    reference = ConversationRef.wecom(
+                        clean_organization,
+                        visible_name,
+                        ChatType(body.get("chat_type", "unknown")),
+                    )
+                    name = reference.key
+                    display_name = reference.display_name
+                    organization = reference.organization
                 chat = self.server.service.add_chat(
-                    str(body.get("name", "")),
+                    name,
                     ChatType(body.get("chat_type", "unknown")),
+                    domain=domain,
+                    display_name=display_name,
+                    organization=organization,
                 )
                 self._json(HTTPStatus.CREATED, {"chat": chat.as_dict()})
                 return
@@ -394,6 +430,37 @@ class BowxtRequestHandler(BaseHTTPRequestHandler):
                 message = self.server.service.enqueue_text(
                     int(match.group(1)),
                     str(body.get("text", "")),
+                    mentions=tuple(body.get("mentions") or ()),
+                    client_id=body.get("client_id"),
+                )
+                self._json(HTTPStatus.ACCEPTED, {"message": message.as_dict()})
+                return
+            if parsed.path == "/api/messages/send":
+                unknown = set(body) - {
+                    "recipient", "domain", "text", "mentions", "client_id"
+                }
+                if unknown:
+                    raise ValueError(
+                        "named send accepts only recipient, domain, text, mentions and client_id"
+                    )
+                recipient = " ".join(str(body.get("recipient", "")).split())
+                requested_domain = body.get("domain")
+                matches = [
+                    chat for chat in self.server.service.store.list_chats()
+                    if recipient in {chat.name, chat.display_name}
+                    and chat.chat_type == ChatType.CONTACT
+                    and (
+                        requested_domain is None
+                        or chat.domain is ConversationDomain(requested_domain)
+                    )
+                ]
+                if not matches:
+                    raise KeyError(f"unknown contact {recipient}")
+                if len(matches) != 1:
+                    raise ValueError(f"contact name {recipient} is ambiguous")
+                self._require_chat_permission(matches[0].id, "write")
+                message = self.server.service.enqueue_text(
+                    matches[0].id, str(body.get("text", "")),
                     mentions=tuple(body.get("mentions") or ()),
                     client_id=body.get("client_id"),
                 )
@@ -455,6 +522,47 @@ class BowxtRequestHandler(BaseHTTPRequestHandler):
                     )
                 self._json(HTTPStatus.OK, {"ok": True})
                 return
+            task_claim_match = re.fullmatch(r"/api/agents/([^/]+)/tasks/claim", parsed.path)
+            if task_claim_match:
+                consumer = unquote(task_claim_match.group(1))
+                header_consumer = self._agent_consumer()
+                if header_consumer and header_consumer != consumer:
+                    raise PermissionError("Agent consumer header does not match task claim path")
+                self.server.service.store.get_agent_instance(consumer)
+                tasks = self.server.service.store.claim_agent_tasks(
+                    consumer, limit=int(body.get("limit", 1)),
+                    lease_seconds=float(body.get("lease_seconds", 900.0)),
+                )
+                self._json(HTTPStatus.OK, {"tasks": [item.as_dict() for item in tasks]})
+                return
+            task_finish_match = re.fullmatch(
+                r"/api/agents/([^/]+)/tasks/([^/]+)/(ack|nack|fail)", parsed.path
+            )
+            if task_finish_match:
+                consumer, task_id, action = (
+                    unquote(task_finish_match.group(1)), unquote(task_finish_match.group(2)),
+                    task_finish_match.group(3),
+                )
+                header_consumer = self._agent_consumer()
+                if header_consumer and header_consumer != consumer:
+                    raise PermissionError("Agent consumer header does not match task path")
+                if action == "ack":
+                    task = self.server.service.store.ack_agent_task(
+                        consumer, task_id, str(body.get("lease_token", ""))
+                    )
+                elif action == "nack":
+                    task = self.server.service.store.nack_agent_task(
+                        consumer, task_id, str(body.get("lease_token", "")),
+                        error=str(body.get("error", "")),
+                        retry_delay=float(body.get("retry_delay", 30.0)),
+                    )
+                else:
+                    task = self.server.service.store.fail_agent_task(
+                        consumer, task_id, str(body.get("lease_token", "")),
+                        error=str(body.get("error", "")),
+                    )
+                self._json(HTTPStatus.OK, {"task": task.as_dict()})
+                return
             if parsed.path == "/api/agent/logs":
                 log = self.server.service.log_agent(
                     str(body.get("agent", "")),
@@ -485,6 +593,37 @@ class BowxtRequestHandler(BaseHTTPRequestHandler):
                     autostart=bool(body.get("autostart", False)),
                 )
                 self._json(HTTPStatus.CREATED, {"instance": instance})
+                return
+            if parsed.path == "/api/agent/schedules":
+                unknown = set(body) - {
+                    "id", "agent", "task_name", "name", "timezone", "hour", "minute",
+                    "days_of_week", "payload", "enabled",
+                }
+                if unknown:
+                    raise ValueError("schedule contains unsupported fields")
+                schedule = self.server.agent_manager.create_schedule(
+                    str(body.get("agent", "")), str(body.get("task_name", "")),
+                    str(body.get("name", "")), schedule_id=body.get("id"),
+                    timezone_name=str(body.get("timezone", "Asia/Shanghai")),
+                    hour=int(body.get("hour", 0)), minute=int(body.get("minute", 0)),
+                    days_of_week=tuple(body.get("days_of_week") or ()),
+                    payload=body.get("payload") or {}, enabled=bool(body.get("enabled", True)),
+                )
+                self._json(HTTPStatus.CREATED, {"schedule": schedule})
+                return
+            if parsed.path == "/api/agent/tasks/run":
+                task = self.server.agent_manager.run_task(
+                    str(body.get("agent", "")), str(body.get("task_name", "")),
+                    body.get("payload") or {},
+                )
+                self._json(HTTPStatus.ACCEPTED, {"task": task})
+                return
+            schedule_run_match = re.fullmatch(r"/api/agent/schedules/([^/]+)/run", parsed.path)
+            if schedule_run_match:
+                task = self.server.agent_manager.run_schedule_now(
+                    unquote(schedule_run_match.group(1)), body.get("payload") or {}
+                )
+                self._json(HTTPStatus.ACCEPTED, {"task": task})
                 return
             action_match = re.fullmatch(
                 r"/api/agent/instances/([^/]+)/(start|stop|restart)", parsed.path
@@ -539,6 +678,32 @@ class BowxtRequestHandler(BaseHTTPRequestHandler):
 
     def do_PATCH(self) -> None:
         parsed = urlparse(self.path)
+        schedule_match = re.fullmatch(r"/api/agent/schedules/([^/]+)", parsed.path)
+        if schedule_match:
+            try:
+                body = self._read_json()
+                unknown = set(body) - {
+                    "name", "timezone", "hour", "minute", "days_of_week", "payload", "enabled"
+                }
+                if unknown or not body:
+                    raise ValueError("schedule update contains unsupported or no fields")
+                changes: dict[str, Any] = {}
+                if "name" in body: changes["name"] = body["name"]
+                if "timezone" in body: changes["timezone_name"] = body["timezone"]
+                if "hour" in body: changes["hour"] = body["hour"]
+                if "minute" in body: changes["minute"] = body["minute"]
+                if "days_of_week" in body: changes["days_of_week"] = body["days_of_week"]
+                if "payload" in body: changes["payload"] = body["payload"]
+                if "enabled" in body: changes["enabled"] = body["enabled"]
+                schedule = self.server.agent_manager.update_schedule(
+                    unquote(schedule_match.group(1)), **changes
+                )
+                self._json(HTTPStatus.OK, {"schedule": schedule})
+            except KeyError as exc:
+                self._json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+            except (ValueError, TypeError) as exc:
+                self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
         instance_match = re.fullmatch(r"/api/agent/instances/([^/]+)", parsed.path)
         if instance_match:
             try:
@@ -603,6 +768,24 @@ class BowxtRequestHandler(BaseHTTPRequestHandler):
 
     def do_DELETE(self) -> None:
         parsed = urlparse(self.path)
+        task_match = re.fullmatch(r"/api/agent/tasks/([^/]+)", parsed.path)
+        if task_match:
+            try:
+                task = self.server.service.store.cancel_agent_task(unquote(task_match.group(1)))
+                self._json(HTTPStatus.OK, {"task": task.as_dict()})
+            except KeyError as exc:
+                self._json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+            except ValueError as exc:
+                self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+        schedule_match = re.fullmatch(r"/api/agent/schedules/([^/]+)", parsed.path)
+        if schedule_match:
+            try:
+                self.server.agent_manager.delete_schedule(unquote(schedule_match.group(1)))
+                self._json(HTTPStatus.OK, {"ok": True})
+            except KeyError as exc:
+                self._json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+            return
         panel_match = re.fullmatch(r"/api/agent/panels/([^/]+)", parsed.path)
         if panel_match:
             try:
@@ -706,7 +889,10 @@ class BowxtRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", "default-src 'self'; connect-src 'self'; style-src 'self'")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self' data:",
+        )
         self.end_headers()
         self.wfile.write(data)
 
@@ -744,11 +930,24 @@ class BowxtRequestHandler(BaseHTTPRequestHandler):
 def serve(service: BowxtService, host: str = "127.0.0.1", port: int = 8787) -> None:
     service.start()
     server = BowxtHTTPServer((host, int(port)), service)
+    previous_sigterm: Any = None
+    if threading.current_thread() is threading.main_thread():
+        previous_sigterm = signal.getsignal(signal.SIGTERM)
+
+        def handle_sigterm(_signum: int, _frame: Any) -> None:
+            # Raising in the main thread lets the normal finally block stop all
+            # managed Agent children before a supervisor restarts the web process.
+            raise KeyboardInterrupt
+
+        signal.signal(signal.SIGTERM, handle_sigterm)
+    server.agent_manager.start_scheduler()
     server.agent_manager.start_autostart()
     try:
         server.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:
         pass
     finally:
+        if previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
         server.server_close()
         service.stop()

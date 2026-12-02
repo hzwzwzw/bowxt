@@ -4,11 +4,14 @@ from dataclasses import dataclass
 from typing import Iterable
 
 from .accessibility import Node, attr_blob, descendants, normalize_role, walk
+from .models import Rect
 
 
 LIST_ROLES = {"list", "list box", "scroll pane", "panel"}
 EDIT_ROLES = {"text", "entry", "text box", "password text", "edit bar"}
 ITEM_ROLES = {"list item", "panel", "section", "paragraph", "unknown"}
+BUTTON_ROLES = {"button", "push button"}
+ENTER_WECHAT_NAMES = {"进入微信", "enter wechat"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,25 +76,134 @@ def find_message_list(root: Node, profile: WeChatProfile = DEFAULT_PROFILE) -> N
 
 
 def find_session_list(root: Node, profile: WeChatProfile = DEFAULT_PROFILE) -> Node | None:
-    candidates: list[tuple[int, int, Node]] = []
+    visible_candidates: list[tuple[int, int, Node]] = []
+    fallback_candidates: list[tuple[int, int, Node]] = []
+    root_bounds = root.bounds
     for node, depth in walk(root, max_depth=18):
         blob = attr_blob(node)
         score = 0
-        if any(value in blob for value in profile.session_list_ids):
+        has_stable_id = any(value in blob for value in profile.session_list_ids)
+        if has_stable_id:
             score += 1000
-        if node.name.casefold() in {"会话", "chats", "sessions"}:
+        name = node.name.casefold()
+        is_named_sessions = name in {"会话", "chats", "sessions"}
+        if is_named_sessions:
             score += 200
+        if name in {"消息", "messages"}:
+            continue
         if node.role in LIST_ROLES:
             score += 20
         else:
             continue
-        if node.bounds:
-            score += 40
+        bounds = node.bounds
+        is_left_sidebar = bool(
+            root_bounds
+            and bounds
+            and bounds.x < root_bounds.x + root_bounds.width * 0.45
+            and bounds.width < root_bounds.width * 0.45
+        )
+        if not (has_stable_id or is_named_sessions or is_left_sidebar):
+            continue
+        if bounds:
+            score += 80
+        if "showing" in node.states or "visible" in node.states:
+            score += 100
         child_names = sum(bool(child.name) for child in node.children()[:20])
         score += child_names
         if score >= 45:
-            candidates.append((score, -depth, node))
+            candidate = (score, -depth, node)
+            if _is_visible_node(node, root):
+                visible_candidates.append(candidate)
+            else:
+                fallback_candidates.append(candidate)
+    # Qt keeps the outer WeChat session list alive without bounds while an
+    # enterprise department is open. Stable ids on that hidden tree must not
+    # outrank the department's actually visible session list.
+    candidates = visible_candidates or fallback_candidates
     return max(candidates, default=(0, 0, None), key=lambda item: item[:2])[2]
+
+
+def find_session_row(session_list: Node, title: str) -> Node | None:
+    """Find a visible session row whose leading title exactly matches.
+
+    Linux WeChat exposes a row as ``title + unread + preview + time``. Matching
+    only the leading title avoids both fuzzy-search collisions and dependence
+    on the changing preview text.
+    """
+
+    wanted = _display_clean(title)
+    matches: list[tuple[int, int, Node]] = []
+    viewport = session_list.bounds
+    for node, depth in walk(session_list, max_depth=4):
+        if node.role not in {"list item", "row", "table row"}:
+            continue
+        value = _display_clean(node.name)
+        if not value or not _has_title_prefix(value, wanted):
+            continue
+        if not _is_visible_node(node, session_list):
+            continue
+        exact = value == wanted
+        score = (200 if exact else 100) - depth
+        if viewport and node.bounds:
+            visible_height = min(node.bounds.bottom, viewport.bottom) - max(
+                node.bounds.y, viewport.y
+            )
+            if visible_height <= 0:
+                continue
+            score += min(visible_height, 80)
+        matches.append((score, -depth, node))
+    return max(matches, default=(0, 0, None), key=lambda item: item[:2])[2]
+
+
+def find_enterprise_back_button(root: Node, session_list: Node | None = None) -> Node | None:
+    """Return the visible left-pane button used to leave an enterprise list."""
+
+    sessions = session_list or find_session_list(root)
+    if sessions is None or sessions.bounds is None:
+        return None
+    candidates: list[tuple[int, Node]] = []
+    # The Linux Qt accessibility bridge currently nests this button around
+    # 13 levels deep under the main frame.
+    for node, depth in walk(root, max_depth=18):
+        if (
+            node.role not in BUTTON_ROLES
+            or _display_clean(node.name) not in {"返回", "Back"}
+            or not _is_visible_node(node, root)
+            or node.bounds is None
+        ):
+            continue
+        bounds = node.bounds
+        # The department return control is immediately above and horizontally
+        # aligned with its visible session list. Do not click an unrelated
+        # return button from a card or content pane.
+        aligned = (
+            bounds.right > sessions.bounds.x
+            and bounds.x < sessions.bounds.right
+            and bounds.bottom <= sessions.bounds.y + 8
+            and bounds.bottom >= sessions.bounds.y - 120
+        )
+        if aligned:
+            candidates.append((100 - depth, node))
+    return max(candidates, default=(0, None), key=lambda item: item[0])[1]
+
+
+def find_context_mention_identity(windows: Iterable[Node], main_window: Node) -> str | None:
+    """Read one unambiguous ``@ name`` item from a visible avatar menu."""
+
+    matches: list[str] = []
+    for window in windows:
+        if window.identity == main_window.identity:
+            continue
+        for node, _depth in walk(window, max_depth=8):
+            if node.role != "menu item" or node.bounds is None:
+                continue
+            value = _display_clean(node.name)
+            if not value.startswith("@"):
+                continue
+            name = value[1:].strip()
+            if name and name not in matches:
+                matches.append(name)
+    return matches[0] if len(matches) == 1 else None
 
 
 def find_search_box(root: Node, profile: WeChatProfile = DEFAULT_PROFILE) -> Node | None:
@@ -111,6 +223,39 @@ def find_search_box(root: Node, profile: WeChatProfile = DEFAULT_PROFILE) -> Nod
         if score >= 100 and is_editable and node.bounds:
             candidates.append((score, -depth, node))
     return max(candidates, default=(0, 0, None), key=lambda item: item[:2])[2]
+
+
+def find_enter_wechat_button(root: Node) -> Node | None:
+    """Find one unambiguous visible auto-login entry button.
+
+    This intentionally accepts only an exact accessible name on a real button.
+    Text labels, fuzzy matches and duplicate candidates fail closed.
+    """
+
+    root_bounds = root.bounds
+    if root_bounds is None:
+        return None
+    matches: list[Node] = []
+    for node, _depth in walk(root, max_depth=16):
+        if node.role not in BUTTON_ROLES or node.bounds is None:
+            continue
+        name = _clean(node.name)
+        description = _clean(node.description)
+        if name not in ENTER_WECHAT_NAMES and description not in ENTER_WECHAT_NAMES:
+            continue
+        bounds = node.bounds
+        if (
+            bounds.width < 40
+            or bounds.height < 20
+            or bounds.x < root_bounds.x
+            or bounds.y < root_bounds.y
+            or bounds.right > root_bounds.right
+            or bounds.bottom > root_bounds.bottom
+            or {"defunct", "disabled", "offscreen"} & node.states
+        ):
+            continue
+        matches.append(node)
+    return matches[0] if len(matches) == 1 else None
 
 
 def find_editor(root: Node, profile: WeChatProfile = DEFAULT_PROFILE) -> Node | None:
@@ -192,6 +337,29 @@ def find_mention_candidate(
 def is_profile_card(window: Node) -> bool:
     """Conservatively identify a WeChat member profile top-level."""
 
+    return _is_profile_card_nodes(_profile_snapshot(window))
+
+
+ProfileNode = tuple[int, str, str, str, Rect | None]
+
+
+def _profile_snapshot(window: Node) -> list[ProfileNode]:
+    """Read every property needed by profile parsing exactly once per node."""
+
+    result: list[ProfileNode] = []
+    for node, depth in walk(window, max_depth=12):
+        raw_name = node.name
+        result.append((
+            depth,
+            _display_clean(raw_name),
+            _clean(raw_name),
+            node.role,
+            node.bounds,
+        ))
+    return result
+
+
+def _is_profile_card_nodes(nodes: list[ProfileNode]) -> bool:
     markers = {
         "remark", "备注", "messages", "发消息", "voice call", "语音通话",
         "语音聊天", "video call", "视频通话", "视频聊天",
@@ -199,8 +367,7 @@ def is_profile_card(window: Node) -> bool:
         "添加备注名",
     }
     found: set[str] = set()
-    for node, _depth in walk(window, max_depth=12):
-        value = _clean(node.name)
+    for _depth, _name, value, _role, _bounds in nodes:
         if value in markers:
             found.add(value)
     return len(found) >= 2
@@ -209,9 +376,15 @@ def is_profile_card(window: Node) -> bool:
 def find_profile_identity(profile_window: Node) -> ProfileIdentity | None:
     """Extract nickname and enterprise organization from a verified card."""
 
-    if not is_profile_card(profile_window):
+    # AT-SPI child enumeration is a D-Bus round trip on the real Qt client.
+    # Snapshot the small profile subtree once: the previous implementation
+    # walked it once for verification, again for the name, and at least twice
+    # for the organization. On a busy client that could turn one card read
+    # into a 20-second blocking operation.
+    nodes = _profile_snapshot(profile_window)
+    if not _is_profile_card_nodes(nodes):
         return None
-    root_bounds = profile_window.bounds
+    root_bounds = nodes[0][4] if nodes else None
     if root_bounds is None:
         return None
     ignored = {
@@ -219,19 +392,17 @@ def find_profile_identity(profile_window: Node) -> ProfileIdentity | None:
         "video call", "视频通话", "add alias", "添加备注", "delete", "删除",
     }
     candidates: list[tuple[int, str]] = []
-    for node, depth in walk(profile_window, max_depth=12):
-        name = _display_clean(node.name)
-        bounds = node.bounds
+    for depth, name, _normalized_name, role, bounds in nodes:
         if (
             not name
             or len(name) > 64
             or name.casefold() in ignored
-            or node.role not in {"button", "label", "text"}
+            or role not in {"button", "label", "text"}
             or bounds is None
             or bounds.y > root_bounds.y + min(130, root_bounds.height * 0.34)
         ):
             continue
-        score = 100 if node.role == "button" else 70
+        score = 100 if role == "button" else 70
         score -= depth
         score -= max(0, bounds.y - root_bounds.y) // 8
         candidates.append((score, name))
@@ -239,16 +410,14 @@ def find_profile_identity(profile_window: Node) -> ProfileIdentity | None:
     if not name:
         return None
 
-    organization = _profile_value_for_label(profile_window, "企业")
+    organization = _profile_value_for_label(nodes, "企业")
     if not organization:
         # Enterprise WeChat contacts also expose a compact @organization
         # label below the nickname. Use it only when the explicit 企业 row is
         # absent; it is never allowed to replace the primary nickname.
         top_limit = root_bounds.y + min(150, root_bounds.height * 0.38)
         top_organizations: list[tuple[int, str]] = []
-        for node, depth in walk(profile_window, max_depth=12):
-            value = _display_clean(node.name)
-            bounds = node.bounds
+        for depth, value, _normalized_name, _role, bounds in nodes:
             if (
                 value.startswith("@")
                 and 1 < len(value) <= 65
@@ -268,28 +437,29 @@ def find_profile_name(profile_window: Node) -> str | None:
     return identity.name if identity else None
 
 
-def _profile_value_for_label(profile_window: Node, label: str) -> str | None:
+def _profile_value_for_label(
+    nodes: list[ProfileNode],
+    label: str,
+) -> str | None:
     keys = [
-        node
-        for node, _depth in walk(profile_window, max_depth=12)
-        if _display_clean(node.name) == label and node.bounds is not None
+        bounds
+        for _depth, value, _normalized_name, _role, bounds in nodes
+        if value == label and bounds is not None
     ]
     candidates: list[tuple[int, int, str]] = []
-    for key in keys:
-        assert key.bounds is not None
-        for node, depth in walk(profile_window, max_depth=12):
-            value = _display_clean(node.name)
-            bounds = node.bounds
+    for key_bounds in keys:
+        assert key_bounds is not None
+        for depth, value, _normalized_name, role, bounds in nodes:
             if (
                 not value
                 or value == label
                 or bounds is None
-                or node.role not in {"button", "label", "text"}
-                or bounds.x <= key.bounds.right
-                or abs(bounds.y - key.bounds.y) > max(4, key.bounds.height // 2)
+                or role not in {"button", "label", "text"}
+                or bounds.x <= key_bounds.right
+                or abs(bounds.y - key_bounds.y) > max(4, key_bounds.height // 2)
             ):
                 continue
-            candidates.append((abs(bounds.y - key.bounds.y), bounds.x + depth, value))
+            candidates.append((abs(bounds.y - key_bounds.y), bounds.x + depth, value))
     return min(candidates, default=(0, 0, None), key=lambda item: (item[0], item[1]))[2]
 
 
@@ -358,3 +528,30 @@ def _clean(value: str) -> str:
 
 def _display_clean(value: str) -> str:
     return " ".join(str(value or "").replace("\u2005", " ").replace("\xa0", " ").split())
+
+
+def _has_title_prefix(value: str, title: str) -> bool:
+    value_folded = value.casefold()
+    title_folded = title.casefold()
+    if value_folded == title_folded:
+        return True
+    if not value_folded.startswith(title_folded):
+        return False
+    remainder = value[len(title):]
+    return bool(remainder) and (
+        remainder[0].isspace()
+        or remainder.startswith(("(", "（", "[", "【"))
+    )
+
+
+def _is_visible_node(node: Node, root: Node) -> bool:
+    bounds = node.bounds
+    root_bounds = root.bounds
+    if bounds is None or {"defunct", "invisible", "offscreen"} & node.states:
+        return False
+    if root_bounds is None:
+        return True
+    return (
+        min(bounds.right, root_bounds.right) > max(bounds.x, root_bounds.x)
+        and min(bounds.bottom, root_bounds.bottom) > max(bounds.y, root_bounds.y)
+    )

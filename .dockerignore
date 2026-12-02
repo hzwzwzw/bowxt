@@ -1,6 +1,14 @@
 .git
 .venv
 .env
+.env.*
+!.env.example
+secrets
+database-keys*.json
+database-cursors*.json
+*.key
+*.pem
+*.log
 __pycache__
 *.py[cod]
 *.db

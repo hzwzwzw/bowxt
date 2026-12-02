@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "bowxt"
 version = "0.4.0"
-description = "Containerized Linux WeChat with safe UI automation, persistence, and a web IM"
+description = "Linux WeChat with read-only local database reception, safe UI sending, agents, and web IM"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "AGPL-3.0-or-later"}
@@ -20,6 +20,7 @@ dependencies = []
 
 [project.optional-dependencies]
 vision = ["Pillow>=10"]
+database = ["cryptography>=43", "zstandard>=0.23", "Pillow>=10", "imageio-ffmpeg>=0.6"]
 
 [project.scripts]
 bowxt = "bowxt.cli:main"

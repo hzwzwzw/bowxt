@@ -22,6 +22,7 @@
           <span id="queue-depth" class="queue-depth">队列 0</span>
         </div>
         <select id="sync-mode" class="mode-select">
+          <option value="database">数据库读取（15 秒）</option>
           <option value="polling">轮询所有会话</option>
           <option value="unread">新消息唤醒</option>
           <option value="paused">暂停</option>
@@ -76,7 +77,8 @@
   <dialog id="chat-dialog">
     <form id="chat-form" class="dialog-card">
       <div class="dialog-heading"><div><h2>添加会话</h2><p id="chat-dialog-help">名称必须与微信中的联系人或群聊完全一致</p></div><button type="button" id="close-dialog" class="icon-button">×</button></div>
-      <label>会话来源<select id="new-chat-source"><option value="wechat">微信会话</option><option value="simulation">模拟调试会话</option></select></label>
+      <label>会话来源<select id="new-chat-source"><option value="wechat">普通微信会话</option><option value="wecom">企业微信部门会话</option><option value="simulation">模拟调试会话</option></select></label>
+      <label id="new-chat-organization-field" hidden>企业微信部门<input id="new-chat-organization" maxlength="128" autocomplete="off" placeholder="例如：柯基服务队"></label>
       <label>会话名称<input id="new-chat-name" required maxlength="128" autocomplete="off" placeholder="例如：张三"></label>
       <label>会话类型<select id="new-chat-type"><option value="contact">联系人</option><option value="group">群聊</option><option id="new-chat-unknown" value="unknown">自动判断 / 未知</option></select></label>
       <div id="dialog-error" class="form-error"></div>
@@ -143,6 +145,26 @@
       <div id="agent-dialog-error" class="form-error"></div>
       <button class="primary-button" type="submit">保存配置</button>
     </form>
+  </dialog>
+  <dialog id="agent-schedule-dialog" class="wide-dialog">
+    <section class="dialog-card schedule-dialog-card">
+      <div class="dialog-heading"><div><h2 id="agent-schedule-title">定时任务</h2><p>任务由 Bowxt 持久化调度；Agent 重启不会丢失待执行任务。</p></div><button type="button" id="close-agent-schedule-dialog" class="icon-button">×</button></div>
+      <form id="agent-schedule-form" class="schedule-form">
+        <div class="field-grid">
+          <label>任务<select id="agent-schedule-task" required></select></label>
+          <label>名称<input id="agent-schedule-name" maxlength="80" required placeholder="每天线上群日报"></label>
+        </div>
+        <div class="field-grid">
+          <label>执行时间<input id="agent-schedule-time" type="time" value="22:30" required></label>
+          <label>时区<input id="agent-schedule-timezone" value="Asia/Shanghai" required></label>
+        </div>
+        <label>固定参数 JSON<textarea id="agent-schedule-payload" rows="3" spellcheck="false">{}</textarea></label>
+        <label class="checkbox-field"><input id="agent-schedule-enabled" type="checkbox" checked> 启用</label>
+        <div id="agent-schedule-error" class="form-error"></div>
+        <button class="primary-button" type="submit">添加定时任务</button>
+      </form>
+      <div id="agent-schedule-list" class="schedule-list"></div>
+    </section>
   </dialog>
   <dialog id="agent-log-dialog" class="wide-dialog">
     <section class="dialog-card log-dialog-card">

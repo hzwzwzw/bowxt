@@ -11,22 +11,38 @@ from datetime import datetime
 from typing import Callable, Iterable
 
 from .accessibility import AtspiBackend, Node, read_accessible_text, walk
-from .errors import ChatNotFound, ControlNotFound, MentionSelectionError
+from .errors import (
+    BackgroundOperationInterrupted,
+    ChatNotFound,
+    ControlNotFound,
+    MentionSelectionError,
+)
 from .input import ClipboardBackend, InputBackend, WaylandClipboard, X11Clipboard, X11Input
-from .models import ChatType, Direction, Message, MessageType, SendReceipt
+from .models import (
+    ConversationDomain,
+    ConversationRef,
+    ChatType,
+    Direction,
+    Message,
+    MessageType,
+    SendReceipt,
+)
 from .parser import MessageParser
 from .safety import SafetyPolicy, SendRateLimiter
 from .selectors import (
     DEFAULT_PROFILE,
     ProfileIdentity,
     WeChatProfile,
+    find_enterprise_back_button,
+    find_context_mention_identity,
+    find_enter_wechat_button,
     find_editor,
-    find_exact_text,
     find_message_list,
     find_mention_candidate,
     find_profile_identity,
     find_search_box,
     find_session_list,
+    find_session_row,
 )
 
 
@@ -65,6 +81,14 @@ class WeChatClient:
         self._root: Node | None = None
         self._chat: str | None = None
         self._chat_type = ChatType.UNKNOWN
+        self._chat_domain = ConversationDomain.AUTO
+        self._chat_display_name: str | None = None
+        self._chat_organization: str | None = None
+        # The Qt message list is stable while profile/context-menu transients
+        # open and close.  Keep the exact list that produced a visible row so
+        # enterprise sender reads do not rediscover the whole main-window
+        # tree before every avatar click.
+        self._message_list_cache: tuple[str, str, Node] | None = None
         self._lock = threading.RLock()
         self._listeners: list[object] = []
         self._known_outgoing: deque[tuple[str, str, float]] = deque(maxlen=128)
@@ -122,6 +146,22 @@ class WeChatClient:
             self._root = self.accessibility.main_window()
             return self
 
+    def click_enter_wechat_if_available(self) -> bool:
+        """Click the visible auto-login entry without claiming login succeeded."""
+
+        with self._lock:
+            root = self._ensure_root()
+            if find_search_box(root, self.profile) is not None:
+                return False
+            button = find_enter_wechat_button(root)
+            if button is None or button.bounds is None:
+                return False
+            self._ensure_input().click(
+                *button.bounds.center,
+                allow_wechat_window_change=True,
+            )
+            return True
+
     def disconnect(self) -> None:
         for listener in list(self._listeners):
             try:
@@ -132,6 +172,7 @@ class WeChatClient:
         with self._lock:
             self._root = None
             self._chat = None
+            self._message_list_cache = None
             self._visual_cache.clear()
 
     def open_chat(
@@ -139,37 +180,112 @@ class WeChatClient:
         chat: str,
         *,
         chat_type: ChatType | str = ChatType.UNKNOWN,
+        domain: ConversationDomain | str | None = None,
+        display_name: str | None = None,
+        organization: str | None = None,
         timeout: float = 5.0,
+        should_interrupt: Callable[[], bool] | None = None,
     ) -> None:
-        """Open a chat using the visible search field and normal input events."""
+        """Open a chat using visible session rows/search and normal input.
+
+        Enterprise department chats use the stable logical name
+        ``department-chat`` (for example ``柯基服务队-26夏3``). They are opened
+        through WeChat's two visible session lists instead of global search.
+        """
 
         if not chat or not chat.strip():
             raise ValueError("chat must be a non-empty string")
         chat_type = ChatType(chat_type)
+        requested_domain = (
+            ConversationDomain.AUTO if domain is None else ConversationDomain(domain)
+        )
+        visible_title = " ".join(str(display_name or chat).split())
+        clean_organization = " ".join(str(organization or "").split()) or None
+        if requested_domain is ConversationDomain.WECOM and not clean_organization:
+            raise ValueError("wecom conversations require an organization")
         with self._lock:
+            self._raise_if_interrupted(should_interrupt)
             root = self._ensure_root()
             # VNC users may switch chats manually between polls. A cached name
             # alone is never proof that the requested chat is still active.
-            if self._chat == chat and self._is_chat_open(root, chat):
+            if self._chat == chat and self._is_target_open(
+                root,
+                chat,
+                domain=requested_domain,
+                display_name=visible_title,
+                organization=clean_organization,
+            ):
                 self._chat_type = chat_type
+                self._remember_conversation(
+                    chat, visible_title, requested_domain, clean_organization, chat_type
+                )
                 return
-            if self._is_chat_open(root, chat):
-                self._chat = chat
-                self._chat_type = chat_type
+            if self._is_target_open(
+                root,
+                chat,
+                domain=requested_domain,
+                display_name=visible_title,
+                organization=clean_organization,
+            ):
+                self._remember_conversation(
+                    chat, visible_title, requested_domain, clean_organization, chat_type
+                )
                 return
             self._assert_clean_surface(root)
             input_backend = self._ensure_input()
+
+            current_enterprise = self._enterprise_context(root)
+            enterprise_target = (
+                (clean_organization, visible_title)
+                if requested_domain is ConversationDomain.WECOM
+                else None
+            )
+            if requested_domain is ConversationDomain.AUTO:
+                enterprise_target = self._enterprise_target(root, chat)
+            if current_enterprise and enterprise_target is None:
+                root = self._leave_enterprise(root, timeout=timeout)
+                if requested_domain is ConversationDomain.AUTO:
+                    enterprise_target = self._enterprise_target(root, chat)
+            elif (
+                current_enterprise
+                and enterprise_target is not None
+                and current_enterprise != enterprise_target[0]
+            ):
+                root = self._leave_enterprise(root, timeout=timeout)
+                if requested_domain is ConversationDomain.AUTO:
+                    enterprise_target = self._enterprise_target(root, chat)
+
+            if enterprise_target is not None:
+                organization, inner_chat = enterprise_target
+                self._open_enterprise_chat(
+                    root,
+                    logical_chat=chat,
+                    organization=organization,
+                    inner_chat=inner_chat,
+                    chat_type=chat_type,
+                    timeout=timeout,
+                )
+                return
+
             sessions = find_session_list(root, self.profile)
-            visible_item = find_exact_text(sessions, chat, max_depth=6) if sessions else None
-            if visible_item and visible_item.role in {"list item", "row", "table row"}:
+            visible_item = find_session_row(sessions, visible_title) if sessions else None
+            if visible_item:
                 point = self._visible_center(visible_item, sessions)
                 if point:
                     input_backend.click(*point)
                     quick_deadline = min(time.monotonic() + 0.9, time.monotonic() + timeout)
                     while time.monotonic() < quick_deadline:
-                        if self._is_chat_open(root, chat):
-                            self._chat = chat
-                            self._chat_type = chat_type
+                        self._raise_if_interrupted(should_interrupt)
+                        root = self._refresh_root()
+                        if self._is_target_open(
+                            root,
+                            chat,
+                            domain=ConversationDomain.WECHAT,
+                            display_name=visible_title,
+                        ):
+                            self._remember_conversation(
+                                chat, visible_title, ConversationDomain.WECHAT, None, chat_type
+                            )
                             return
                         self._sleep(0.12)
             search = find_search_box(root, self.profile)
@@ -178,48 +294,294 @@ class WeChatClient:
             input_backend.click(*search.bounds.center)
             self._sleep(self.safety.action_delay)
             input_backend.shortcut("ctrl", "a")
-            with self._ensure_clipboard().text(chat):
+            with self._ensure_clipboard().text(visible_title):
                 input_backend.shortcut("ctrl", "v")
                 self._sleep(max(0.18, self.safety.paste_settle_delay))
 
             deadline = time.monotonic() + timeout
             result: Node | None = None
             while time.monotonic() < deadline:
-                result = self._find_chat_result(root, chat, search)
+                result = self._find_chat_result(root, visible_title, search)
                 if result and result.bounds:
                     break
                 self._sleep(0.15)
+                self._raise_if_interrupted(should_interrupt)
             if result is None or result.bounds is None:
                 input_backend.press("esc")
                 raise ChatNotFound(f"no visible exact search result for chat {chat!r}")
             input_backend.click(*result.bounds.center)
 
             while time.monotonic() < deadline:
-                if self._is_chat_open(root, chat):
-                    self._chat = chat
-                    self._chat_type = chat_type
+                self._raise_if_interrupted(should_interrupt)
+                root = self._refresh_root()
+                if self._is_target_open(
+                    root,
+                    chat,
+                    domain=ConversationDomain.WECHAT,
+                    display_name=visible_title,
+                ):
+                    self._remember_conversation(
+                        chat, visible_title, ConversationDomain.WECHAT, None, chat_type
+                    )
                     return
                 self._sleep(0.15)
             raise ControlNotFound(f"chat {chat!r} opened, but its message list/editor was not exposed")
+
+    def _enterprise_context(self, root: Node) -> str | None:
+        sessions = find_session_list(root, self.profile)
+        if sessions is None or sessions.bounds is None:
+            return None
+        name = " ".join(sessions.name.split()).strip()
+        if not name or name.casefold() in {"会话", "chats", "sessions"}:
+            return None
+        if find_enterprise_back_button(root, sessions) is None:
+            return None
+        return name
+
+    def _enterprise_target(self, root: Node, chat: str) -> tuple[str, str] | None:
+        """Resolve a logical department-chat name against visible UI state."""
+
+        normalized = " ".join(chat.split()).strip()
+        current = self._enterprise_context(root)
+        if current and normalized.casefold().startswith(f"{current}-".casefold()):
+            inner = normalized[len(current) + 1 :].strip()
+            return (current, inner) if inner else None
+
+        sessions = find_session_list(root, self.profile)
+        if sessions is None:
+            return None
+        # Try the longest department prefix first so department names may
+        # themselves contain a hyphen.
+        separators = [index for index, value in enumerate(normalized) if value == "-"]
+        for index in reversed(separators):
+            organization = normalized[:index].strip()
+            inner = normalized[index + 1 :].strip()
+            if organization and inner and find_session_row(sessions, organization):
+                return organization, inner
+        return None
+
+    def _open_enterprise_chat(
+        self,
+        root: Node,
+        *,
+        logical_chat: str,
+        organization: str,
+        inner_chat: str,
+        chat_type: ChatType,
+        timeout: float,
+    ) -> None:
+        input_backend = self._ensure_input()
+        entered = self._enterprise_context(root) == organization
+        try:
+            if not entered:
+                sessions = find_session_list(root, self.profile)
+                row = find_session_row(sessions, organization) if sessions else None
+                point = self._visible_center(row, sessions) if row and sessions else None
+                if point is None:
+                    raise ChatNotFound(
+                        f"enterprise department {organization!r} is not visible"
+                    )
+                input_backend.click(*point)
+                # Opening a department replaces a large Qt accessibility
+                # subtree. Reacquire the top-level before touching it again;
+                # dereferencing stale pyatspi objects can terminate the
+                # process instead of raising a Python exception.
+                self._sleep(max(0.6, self.safety.action_delay))
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    root = self._refresh_root()
+                    if self._enterprise_context(root) == organization:
+                        entered = True
+                        break
+                    self._sleep(0.15)
+                if not entered:
+                    raise ControlNotFound(
+                        f"enterprise department {organization!r} did not open"
+                    )
+
+            root, sessions, row = self._wait_for_stable_session_row(
+                root, inner_chat, timeout=timeout
+            )
+            point = self._visible_center(row, sessions) if row and sessions else None
+            if point is None:
+                raise ChatNotFound(
+                    f"chat {inner_chat!r} is not visible in department {organization!r}"
+                )
+            input_backend.click(*point)
+            self._sleep(max(0.6, self.safety.action_delay))
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                root = self._refresh_root()
+                if self._enterprise_context(root) == organization and self._is_chat_open(
+                    root, inner_chat
+                ):
+                    self._chat = logical_chat
+                    resolved_type = (
+                        ChatType.GROUP if chat_type is ChatType.UNKNOWN else chat_type
+                    )
+                    self._remember_conversation(
+                        logical_chat,
+                        inner_chat,
+                        ConversationDomain.WECOM,
+                        organization,
+                        resolved_type,
+                    )
+                    return
+                self._sleep(0.15)
+            raise ControlNotFound(
+                f"enterprise chat {logical_chat!r} opened without a readable message pane"
+            )
+        except Exception:
+            # A failed nested navigation must not strand later reads/sends in
+            # the department's alternate session list.
+            if entered and self._enterprise_context(root) == organization:
+                try:
+                    self._leave_enterprise(root, timeout=min(timeout, 2.5))
+                except Exception:
+                    pass
+            raise
+
+    def _wait_for_stable_session_row(
+        self,
+        root: Node,
+        title: str,
+        *,
+        timeout: float,
+    ) -> tuple[Node, Node | None, Node | None]:
+        """Wait until a newly opened department stops reordering its rows."""
+
+        deadline = time.monotonic() + timeout
+        previous: tuple[str, object] | None = None
+        sessions: Node | None = None
+        row: Node | None = None
+        while time.monotonic() < deadline:
+            root = self._refresh_root()
+            sessions = find_session_list(root, self.profile)
+            row = find_session_row(sessions, title) if sessions else None
+            signature = (row.identity, row.bounds) if row is not None else None
+            if signature is not None and signature == previous:
+                return root, sessions, row
+            previous = signature
+            self._sleep(0.2)
+        return root, sessions, row
+
+    def _leave_enterprise(self, root: Node, *, timeout: float) -> Node:
+        sessions = find_session_list(root, self.profile)
+        back = find_enterprise_back_button(root, sessions)
+        if back is None or back.bounds is None:
+            raise ControlNotFound("enterprise session-list return button was not found")
+        self._ensure_input().click(*back.bounds.center)
+        # This particular Qt transition destroys the enterprise accessibility
+        # subtree asynchronously. Querying pyatspi during that teardown can
+        # trigger a native GLib trap instead of a catchable exception. The
+        # real Linux client can take more than a second; keep a conservative fixed
+        # settle that is independent of the user's normal key/mouse pacing.
+        self._sleep(max(3.0, self.safety.action_delay))
+        root = self._refresh_root()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self._enterprise_context(root) is None:
+                # The department list has been destroyed.  Keeping the old
+                # logical chat cached makes the next ordinary-WeChat action
+                # spend time disproving a state which can no longer be true.
+                self._chat = None
+                self._chat_display_name = None
+                self._chat_domain = ConversationDomain.AUTO
+                self._chat_organization = None
+                self._chat_type = ChatType.UNKNOWN
+                self._message_list_cache = None
+                return root
+            self._sleep(0.1)
+            root = self._refresh_root()
+        raise ControlNotFound("enterprise session list did not return to normal conversations")
+
+    def return_to_primary_sessions(
+        self,
+        *,
+        timeout: float = 2.5,
+        should_interrupt: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Leave a WeCom department list after its pending reads are complete.
+
+        This uses only the visible return button.  The transition itself is an
+        atomic safety boundary because Linux WeChat destroys its Qt/AT-SPI
+        subtree asynchronously; an outgoing send may interrupt before the
+        click, but never halfway through that teardown.
+        """
+
+        with self._lock:
+            self._raise_if_interrupted(should_interrupt)
+            root = self._ensure_root()
+            if self._enterprise_context(root) is None:
+                return False
+            self._assert_clean_surface(root)
+            self._leave_enterprise(root, timeout=timeout)
+            return True
+
+    def _is_target_open(
+        self,
+        root: Node,
+        chat: str,
+        *,
+        domain: ConversationDomain = ConversationDomain.AUTO,
+        display_name: str | None = None,
+        organization: str | None = None,
+    ) -> bool:
+        if domain is ConversationDomain.AUTO and chat == self._chat:
+            domain = self._chat_domain
+            display_name = display_name or self._chat_display_name
+            organization = organization or self._chat_organization
+        if domain is ConversationDomain.WECOM:
+            return bool(
+                organization
+                and self._enterprise_context(root) == organization
+                and self._is_chat_open(root, display_name or chat)
+            )
+        if domain is ConversationDomain.WECHAT:
+            return self._enterprise_context(root) is None and self._is_chat_open(
+                root, display_name or chat
+            )
+        organization = self._enterprise_context(root)
+        normalized = " ".join(chat.split()).strip()
+        if organization and normalized.casefold().startswith(
+            f"{organization}-".casefold()
+        ):
+            inner = normalized[len(organization) + 1 :].strip()
+            return bool(inner) and self._is_chat_open(root, inner)
+        return self._is_chat_open(root, normalized)
 
     def get_visible_messages(
         self,
         chat: str | None = None,
         *,
         chat_type: ChatType | str = ChatType.UNKNOWN,
+        domain: ConversationDomain | str | None = None,
+        display_name: str | None = None,
+        organization: str | None = None,
         enrich_senders: bool = True,
         sender_limit: int | None = None,
+        should_interrupt: Callable[[], bool] | None = None,
     ) -> list[Message]:
         """Read the currently rendered messages; this never scrolls the chat."""
 
         with self._lock:
+            self._raise_if_interrupted(should_interrupt)
             if chat is not None:
-                self.open_chat(chat, chat_type=chat_type)
+                self.open_chat(
+                    chat,
+                    chat_type=chat_type,
+                    domain=domain,
+                    display_name=display_name,
+                    organization=organization,
+                    should_interrupt=should_interrupt,
+                )
+            self._raise_if_interrupted(should_interrupt)
             root = self._ensure_root()
             message_list = find_message_list(root, self.profile)
             if message_list is None:
                 raise ControlNotFound("chat message list was not found")
             active_chat = chat or self._chat or self._infer_chat_title(root) or "<current>"
+            self._message_list_cache = (active_chat, root.identity, message_list)
             requested_type = ChatType(chat_type)
             active_type = (
                 requested_type
@@ -227,6 +589,16 @@ class WeChatClient:
                 else self._chat_type
             )
             messages = self.parser.parse_list(message_list, chat=active_chat, chat_type=active_type)
+            self._raise_if_interrupted(should_interrupt)
+            messages = [
+                replace(
+                    item,
+                    chat_domain=self._chat_domain,
+                    chat_display_name=self._chat_display_name or active_chat,
+                    chat_organization=self._chat_organization,
+                )
+                for item in messages
+            ]
             visual_enabled = self.visual_direction or self.uia_sender
             if visual_enabled:
                 messages = self._apply_visual_cache(
@@ -281,10 +653,16 @@ class WeChatClient:
                             "sender enrichment failed; verify the requested optional "
                             "dependencies and desktop screen-capture permission"
                         ) from exc
-            if self.uia_sender and enrich_senders and active_type is ChatType.GROUP and any(
+            enterprise_context = self._enterprise_context(root)
+            if (
+                self.uia_sender
+                and enrich_senders
+                and active_type is ChatType.GROUP
+                and any(
                 (item.sender is None or item.sender_organization is None)
                 and item.direction is Direction.INCOMING
                 for item in messages
+                )
             ):
                 try:
                     messages = self._enrich_uia_senders(
@@ -292,8 +670,12 @@ class WeChatClient:
                         message_list=message_list,
                         main_window=root,
                         expected_chat=active_chat,
+                        enterprise_organization=enterprise_context,
                         limit=sender_limit,
+                        should_interrupt=should_interrupt,
                     )
+                except BackgroundOperationInterrupted:
+                    raise
                 except Exception as exc:
                     raise RuntimeError(
                         "profile-card UIA sender enrichment failed and further input was stopped"
@@ -302,7 +684,12 @@ class WeChatClient:
                 self._remember_visual(messages)
             return self._apply_outgoing_hints(messages)
 
-    def discover_unread_chats(self, *, limit: int = 1) -> list[str]:
+    def discover_unread_chats(
+        self,
+        *,
+        limit: int = 1,
+        should_interrupt: Callable[[], bool] | None = None,
+    ) -> list[str]:
         """Open at most ``limit`` visible unread rows and return their titles.
 
         Linux WeChat exposes the whole session row as one combined accessible
@@ -311,42 +698,208 @@ class WeChatClient:
         is slower, but preserves names containing spaces and punctuation.
         """
 
+        return [
+            item.key
+            for item in self.discover_unread_conversations(
+                limit=limit, should_interrupt=should_interrupt
+            )
+        ]
+
+    def discover_unread_conversations(
+        self,
+        *,
+        limit: int = 1,
+        should_interrupt: Callable[[], bool] | None = None,
+    ) -> list[ConversationRef]:
+        """Return typed unread conversations from both visible navigation domains."""
+
         if limit < 1:
             return []
         with self._lock:
+            self._raise_if_interrupted(should_interrupt)
             root = self._ensure_root()
             self._assert_clean_surface(root)
-            sessions = find_session_list(root, self.profile)
-            if sessions is None:
-                return []
-            unread_rows = [
-                row for row in sessions.children()
-                if row.role in {"list item", "row", "table row"}
-                and row.bounds is not None
-                and re.search(r"(?:\d+\s*条未读|\bunread\b)", row.name, re.IGNORECASE)
-            ]
-            discovered: list[str] = []
-            for row in unread_rows[:limit]:
+            organization = self._enterprise_context(root)
+            discovered: list[ConversationRef] = []
+            if organization:
+                discovered.extend(self._discover_unread_in_enterprise(
+                    root,
+                    organization=organization,
+                    limit=limit,
+                    should_interrupt=should_interrupt,
+                ))
+                if len(discovered) >= limit:
+                    return discovered
+                # The department replaces the ordinary session list. Staying
+                # inside it would starve every normal-WeChat red dot forever,
+                # so finish the inner scan and return to the outer list in the
+                # same wake cycle.
+                root = self._leave_enterprise(root, timeout=2.5)
+
+            processed: set[str] = set()
+            while len(discovered) < limit:
+                self._raise_if_interrupted(should_interrupt)
+                sessions = find_session_list(root, self.profile)
+                if sessions is None:
+                    break
+                unread_rows = [
+                    row for row in sessions.children()
+                    if self._is_unread_row(row) and row.identity not in processed
+                ]
+                if not unread_rows:
+                    break
+                row = unread_rows[0]
+                processed.add(row.identity)
                 point = self._visible_center(row, sessions)
                 if point is None:
                     continue
                 previous_title = self._infer_chat_title(root)
                 self._ensure_input().click(*point)
+                self._sleep(max(0.12, self.safety.action_delay))
+                root = self._refresh_root()
                 deadline = time.monotonic() + 2.0
+                entered_organization: str | None = None
+                opened_title: str | None = None
                 while time.monotonic() < deadline:
+                    self._raise_if_interrupted(should_interrupt)
+                    entered_organization = self._enterprise_context(root)
+                    if entered_organization:
+                        break
                     if find_message_list(root, self.profile) and find_editor(root, self.profile):
-                        title = self._infer_chat_title(root)
+                        title = self._normalized_chat_title(self._infer_chat_title(root))
                         if title and title != previous_title:
-                            title = re.sub(r"\s*[（(]\d+[）)]\s*$", "", title).strip()
-                            if title and title not in discovered:
-                                chat_type = self._infer_chat_type(root, title)
-                                discovered.append(title)
-                                self._discovered_chat_types[title] = chat_type
-                                self._chat = title
-                                self._chat_type = chat_type
+                            opened_title = title
                             break
                     self._sleep(0.1)
+
+                if entered_organization:
+                    nested = self._discover_unread_in_enterprise(
+                        root,
+                        organization=entered_organization,
+                        limit=limit - len(discovered),
+                        should_interrupt=should_interrupt,
+                    )
+                    if not nested:
+                        # Some WeChat builds consume the inner red badge while
+                        # opening the department. If it auto-selected a real
+                        # inner row, preserve that conversation as the wakeup.
+                        title = self._normalized_chat_title(self._infer_chat_title(root))
+                        nested_sessions = find_session_list(root, self.profile)
+                        if title and nested_sessions and find_session_row(nested_sessions, title):
+                            value = ConversationRef.wecom(
+                                entered_organization,
+                                title,
+                                self._infer_chat_type(root, title),
+                            )
+                            nested = [value]
+                            self._remember_discovered_chat(root, value)
+                    for value in nested:
+                        if value.key not in {item.key for item in discovered}:
+                            discovered.append(value)
+                    if len(discovered) >= limit:
+                        break
+                    root = self._leave_enterprise(root, timeout=2.5)
+                    continue
+
+                if opened_title and opened_title not in {item.key for item in discovered}:
+                    kind = self._infer_chat_type(root, opened_title)
+                    value = ConversationRef.wechat(opened_title, kind)
+                    discovered.append(value)
+                    self._remember_discovered_chat(root, value)
             return discovered
+
+    def _discover_unread_in_enterprise(
+        self,
+        root: Node,
+        *,
+        organization: str,
+        limit: int,
+        should_interrupt: Callable[[], bool] | None = None,
+    ) -> list[ConversationRef]:
+        discovered: list[ConversationRef] = []
+        sessions = find_session_list(root, self.profile)
+        if sessions is None:
+            return discovered
+        unread_rows = [row for row in sessions.children() if self._is_unread_row(row)]
+        for row in unread_rows:
+            self._raise_if_interrupted(should_interrupt)
+            if len(discovered) >= limit:
+                break
+            point = self._visible_center(row, sessions)
+            if point is None:
+                continue
+            previous_title = self._infer_chat_title(root)
+            self._ensure_input().click(*point)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                self._raise_if_interrupted(should_interrupt)
+                if (
+                    self._enterprise_context(root) == organization
+                    and find_message_list(root, self.profile)
+                    and find_editor(root, self.profile)
+                ):
+                    title = self._normalized_chat_title(self._infer_chat_title(root))
+                    if title and title != previous_title:
+                        value = ConversationRef.wecom(
+                            organization, title, self._infer_chat_type(root, title)
+                        )
+                        if value.key not in {item.key for item in discovered}:
+                            discovered.append(value)
+                            self._remember_discovered_chat(root, value)
+                        break
+                self._sleep(0.1)
+        return discovered
+
+    @staticmethod
+    def _is_unread_row(row: Node) -> bool:
+        if row.role not in {"list item", "row", "table row"} or row.bounds is None:
+            return False
+        if re.search(r"(?:\d+\s*条未读|\bunread\b)", row.name, re.IGNORECASE):
+            return True
+        # Some Qt builds update the badge child before rebuilding the combined
+        # session-row name. Reading that small structural child avoids waiting
+        # for the eventually-consistent flattened label.
+        badge_pattern = re.compile(
+            r"(?:\d+\s*条(?:未读|新消息)|未读消息?|新消息|unread(?:\s+messages?)?)",
+            re.IGNORECASE,
+        )
+        for node, depth in walk(row, max_depth=3, include_root=False):
+            if depth > 3:
+                continue
+            values = (node.name, node.description, *node.attributes.values())
+            if any(
+                badge_pattern.fullmatch(" ".join(str(value or "").split()))
+                for value in values
+                if value
+            ):
+                return True
+            attributes = " ".join(
+                f"{key}={value}" for key, value in node.attributes.items()
+            )
+            if re.search(r"(?:^|[\s_=-])(unread|new-message|badge)(?:$|[\s_=-])", attributes, re.I):
+                return True
+        return False
+
+    @staticmethod
+    def _normalized_chat_title(title: str | None) -> str | None:
+        if not title:
+            return None
+        value = re.sub(r"\s*[（(]\d+[）)]\s*$", "", title).strip()
+        return value or None
+
+    def _remember_discovered_chat(
+        self,
+        root: Node,
+        conversation: ConversationRef,
+    ) -> None:
+        self._discovered_chat_types[conversation.key] = conversation.chat_type
+        self._remember_conversation(
+            conversation.key,
+            conversation.display_name,
+            conversation.domain,
+            conversation.organization,
+            conversation.chat_type,
+        )
 
     def discovered_chat_type(self, chat: str) -> ChatType:
         """Return the type observed while opening an unread conversation."""
@@ -364,9 +917,16 @@ class WeChatClient:
             if title:
                 title = re.sub(r"\s*[（(]\d+[）)]\s*$", "", title).strip()
                 if title:
-                    self._chat = title
-                    self._chat_type = self._infer_chat_type(root, title)
-                    return title
+                    organization = self._enterprise_context(root)
+                    value = (
+                        ConversationRef.wecom(
+                            organization, title, self._infer_chat_type(root, title)
+                        )
+                        if organization
+                        else ConversationRef.wechat(title, self._infer_chat_type(root, title))
+                    )
+                    self._remember_discovered_chat(root, value)
+                    return value.key
             return None
 
     def enrich_visible_senders(
@@ -374,6 +934,11 @@ class WeChatClient:
         messages: Iterable[Message],
         *,
         chat: str | None = None,
+        domain: ConversationDomain | str | None = None,
+        display_name: str | None = None,
+        organization: str | None = None,
+        current_only: bool = False,
+        should_interrupt: Callable[[], bool] | None = None,
     ) -> list[Message]:
         """Read profile cards for the supplied visible group-message rows.
 
@@ -386,8 +951,54 @@ class WeChatClient:
         if not self.uia_sender or not values:
             return values
         with self._lock:
+            self._raise_if_interrupted(should_interrupt)
+            if chat is not None:
+                sample = values[0]
+                target_domain = ConversationDomain(domain or sample.chat_domain)
+                target_display_name = display_name or sample.chat_display_name or chat
+                target_organization = organization or sample.chat_organization
+                cached_message_list = self._cached_enterprise_message_list(
+                    root=self._ensure_root(),
+                    chat=chat,
+                    domain=target_domain,
+                    organization=target_organization,
+                ) if current_only else None
+                if current_only:
+                    if cached_message_list is None:
+                        root = self._ensure_root()
+                        if not self._is_target_open(
+                            root,
+                            chat,
+                            domain=target_domain,
+                            display_name=target_display_name,
+                            organization=target_organization,
+                        ):
+                            return values
+                else:
+                    self.open_chat(
+                        chat,
+                        chat_type=sample.chat_type,
+                        domain=target_domain,
+                        display_name=target_display_name,
+                        organization=target_organization,
+                        should_interrupt=should_interrupt,
+                    )
+            self._raise_if_interrupted(should_interrupt)
             root = self._ensure_root()
-            message_list = find_message_list(root, self.profile)
+            cached_message_list = self._cached_enterprise_message_list(
+                root=root,
+                chat=chat,
+                domain=(target_domain if chat is not None else self._chat_domain),
+                organization=(
+                    target_organization if chat is not None else self._chat_organization
+                ),
+            ) if current_only else None
+            enterprise_organization = (
+                target_organization
+                if cached_message_list is not None
+                else self._enterprise_context(root)
+            )
+            message_list = cached_message_list or find_message_list(root, self.profile)
             if message_list is None:
                 raise ControlNotFound("chat message list was not found")
             active_chat = chat or self._chat or self._infer_chat_title(root) or "<current>"
@@ -396,11 +1007,19 @@ class WeChatClient:
                 message_list=message_list,
                 main_window=root,
                 expected_chat=active_chat,
+                enterprise_organization=enterprise_organization,
+                should_interrupt=should_interrupt,
             )
             self._remember_visual(enriched)
             return enriched
 
-    def extract_visible_image(self, message: Message, *, chat: str | None = None) -> Message:
+    def extract_visible_image(
+        self,
+        message: Message,
+        *,
+        chat: str | None = None,
+        should_interrupt: Callable[[], bool] | None = None,
+    ) -> Message:
         """Upgrade a visible image bubble using WeChat's viewer and Ctrl+C.
 
         The click and shortcut are ordinary visible input. The viewer must be
@@ -411,9 +1030,18 @@ class WeChatClient:
         if message.type is not MessageType.IMAGE:
             raise ValueError("message must be an image")
         with self._lock:
+            self._raise_if_interrupted(should_interrupt)
             expected_chat = chat or message.chat
             if expected_chat:
-                self.open_chat(expected_chat, chat_type=message.chat_type)
+                self.open_chat(
+                    expected_chat,
+                    chat_type=message.chat_type,
+                    domain=message.chat_domain,
+                    display_name=message.chat_display_name,
+                    organization=message.chat_organization,
+                    should_interrupt=should_interrupt,
+                )
+            self._raise_if_interrupted(should_interrupt)
             root = self._ensure_root()
             self._assert_clean_surface(root, expected_chat=expected_chat)
             raw_bounds = message.raw.get("image_bounds")
@@ -445,8 +1073,11 @@ class WeChatClient:
             try:
                 with clipboard.preserved():
                     clipboard.clear()
+                    self._raise_if_interrupted(should_interrupt)
                     input_backend.click(*point, allow_wechat_window_change=True)
-                    viewer = self._wait_for_image_viewer(root)
+                    viewer = self._wait_for_image_viewer(
+                        root, should_interrupt=should_interrupt
+                    )
                     if viewer is None:
                         raise ControlNotFound("WeChat image viewer did not open")
                     viewer_window = input_backend.active_window()
@@ -459,6 +1090,7 @@ class WeChatClient:
                     input_backend.shortcut_active_wechat("ctrl", "c")
                     deadline = time.monotonic() + 2.5
                     while time.monotonic() < deadline:
+                        self._raise_if_interrupted(should_interrupt)
                         image = clipboard.read_image()
                         if image is not None:
                             break
@@ -475,9 +1107,15 @@ class WeChatClient:
                 raw={**message.raw, "image_source": "viewer_clipboard"},
             )
 
-    def _wait_for_image_viewer(self, main_window: Node) -> Node | None:
+    def _wait_for_image_viewer(
+        self,
+        main_window: Node,
+        *,
+        should_interrupt: Callable[[], bool] | None = None,
+    ) -> Node | None:
         deadline = time.monotonic() + 2.5
         while time.monotonic() < deadline:
+            self._raise_if_interrupted(should_interrupt)
             extras = [
                 window for window in self.accessibility.windows()
                 if window.identity != main_window.identity
@@ -539,7 +1177,7 @@ class WeChatClient:
             window for window in self.accessibility.windows()
             if window.identity != main_window.identity
         ]
-        if extras or not self._is_chat_open(main_window, expected_chat):
+        if extras or not self._is_target_open(main_window, expected_chat):
             self._interaction_blocked = True
             raise ControlNotFound(
                 "image viewer did not close cleanly or the active chat changed; input locked"
@@ -551,6 +1189,9 @@ class WeChatClient:
         text: str,
         *,
         chat_type: ChatType | str = ChatType.UNKNOWN,
+        domain: ConversationDomain | str | None = None,
+        display_name: str | None = None,
+        organization: str | None = None,
         mentions: Iterable[str] = (),
         verify: bool = True,
         verify_timeout: float = 1.2,
@@ -570,7 +1211,13 @@ class WeChatClient:
             self._limiter.acquire(chat)
             timings["rate_limit_s"] = time.monotonic() - phase_started
             phase_started = time.monotonic()
-            self.open_chat(chat, chat_type=chat_type)
+            self.open_chat(
+                chat,
+                chat_type=chat_type,
+                domain=domain,
+                display_name=display_name,
+                organization=organization,
+            )
             timings["open_chat_s"] = time.monotonic() - phase_started
             root = self._ensure_root()
             editor = find_editor(root, self.profile)
@@ -670,6 +1317,11 @@ class WeChatClient:
         assert self._root is not None
         return self._root
 
+    def _refresh_root(self) -> Node:
+        root = self.accessibility.main_window()
+        self._root = root
+        return root
+
     def _apply_outgoing_hints(self, messages: list[Message]) -> list[Message]:
         now = time.monotonic()
         while self._known_outgoing and self._known_outgoing[0][2] < now:
@@ -744,7 +1396,7 @@ class WeChatClient:
         for item in messages:
             if not (
                 item.raw.get("direction_source") == "window_pixels"
-                or item.raw.get("sender_source") == "profile_uia"
+                or item.raw.get("sender_source") in {"profile_uia", "context_menu_at"}
             ):
                 continue
             confidence = item.raw.get("sender_confidence")
@@ -767,11 +1419,14 @@ class WeChatClient:
         message_list: Node,
         main_window: Node,
         expected_chat: str,
+        enterprise_organization: str | None = None,
         limit: int | None = None,
+        should_interrupt: Callable[[], bool] | None = None,
     ) -> list[Message]:
         result: list[Message] = []
         attempted = 0
         for item in messages:
+            self._raise_if_interrupted(should_interrupt)
             if (
                 (item.sender is not None and item.sender_organization is not None)
                 or item.chat_type is not ChatType.GROUP
@@ -796,13 +1451,22 @@ class WeChatClient:
                 message_list=message_list,
                 main_window=main_window,
                 expected_chat=expected_chat,
+                enterprise_organization=enterprise_organization,
+                should_interrupt=should_interrupt,
             )
             if identity:
                 result.append(replace(
                     item,
                     sender=identity.name or item.sender,
                     sender_organization=identity.organization or item.sender_organization,
-                    raw={**item.raw, "sender_source": "profile_uia"},
+                    raw={
+                        **item.raw,
+                        "sender_source": (
+                            "context_menu_at"
+                            if enterprise_organization
+                            else "profile_uia"
+                        ),
+                    },
                 ))
             else:
                 result.append(item)
@@ -815,8 +1479,10 @@ class WeChatClient:
         message_list: Node,
         main_window: Node,
         expected_chat: str,
+        enterprise_organization: str | None = None,
+        should_interrupt: Callable[[], bool] | None = None,
     ) -> ProfileIdentity | None:
-        self._assert_clean_surface(main_window, expected_chat=expected_chat)
+        self._raise_if_interrupted(should_interrupt)
         clip = message_list.bounds
         if clip is None:
             return None
@@ -825,31 +1491,199 @@ class WeChatClient:
         # left edge and 8 px from its top edge. Use a conservative interior
         # point. The former +56/+40 target was then scaled against the X11
         # outer window and landed to the right/below the avatar on Xvfb.
-        x = row_bounds.x + min(36, max(24, row_bounds.width // 18))
+        # The context-menu experiment on the real 1280x900 client showed the
+        # reliable avatar interior at row.x + 24.  Moving farther right can
+        # land on the bubble for narrow/short enterprise rows.
+        x = row_bounds.x + 24
         y = row_bounds.y + min(26, max(18, row_bounds.height // 3))
         if not (clip.x <= x < clip.right and clip.y <= y < clip.bottom):
             return None
+        if enterprise_organization:
+            # ``get_visible_messages`` already proved the typed enterprise
+            # conversation and supplied this exact live list.  Re-running
+            # ``_is_target_open`` here traversed the large Qt tree before and
+            # after every right click (about six seconds per row on the real
+            # client).  The cached list plus the typed conversation state is
+            # a fail-closed anchor for this short, non-sending operation.
+            if self._cached_enterprise_message_list(
+                root=main_window,
+                chat=expected_chat,
+                domain=ConversationDomain.WECOM,
+                organization=enterprise_organization,
+            ) is not message_list:
+                return None
+            self._assert_clean_surface(main_window)
+            known_windows = {
+                window.identity for window in self.accessibility.windows()
+            }
+            return self._read_enterprise_context_identity(
+                x,
+                y,
+                main_window=main_window,
+                expected_chat=expected_chat,
+                organization=enterprise_organization,
+                known_windows=known_windows,
+                should_interrupt=should_interrupt,
+            )
+        self._assert_clean_surface(main_window, expected_chat=expected_chat)
         known_windows = {window.identity for window in self.accessibility.windows()}
-        input_backend = self._ensure_input()
-        input_backend.click(x, y)
-        deadline = time.monotonic() + 1.8
+        return self._read_wechat_profile_identity(
+            x,
+            y,
+            main_window=main_window,
+            expected_chat=expected_chat,
+            known_windows=known_windows,
+            should_interrupt=should_interrupt,
+        )
+
+    def _read_enterprise_context_identity(
+        self,
+        x: int,
+        y: int,
+        *,
+        main_window: Node,
+        expected_chat: str,
+        organization: str,
+        known_windows: set[str],
+        should_interrupt: Callable[[], bool] | None = None,
+    ) -> ProfileIdentity | None:
+        """Read a WeCom sender only from its visible avatar context menu."""
+
+        self._ensure_input().right_click(x, y)
+        appearance_deadline = time.monotonic() + 1.8
+        content_deadline: float | None = None
         try:
-            while time.monotonic() < deadline:
+            while True:
+                now = time.monotonic()
+                if now >= (content_deadline or appearance_deadline):
+                    return None
+                self._raise_if_interrupted(should_interrupt)
+                windows = self.accessibility.windows()
+                popups = [
+                    window for window in windows
+                    if window.identity not in known_windows
+                    and window.identity != main_window.identity
+                ]
+                if popups and content_deadline is None:
+                    # The enterprise avatar menu has a different, much
+                    # shallower tree than a normal WeChat profile card. Give
+                    # that menu enough time to publish its @name item, but
+                    # never pass it through the profile-card selector.
+                    content_deadline = time.monotonic() + 3.0
+                name = find_context_mention_identity(popups, main_window)
+                if name:
+                    return ProfileIdentity(name, organization)
+                self._sleep(0.08)
+        finally:
+            # The cached enterprise list remains the chat anchor.  Avoid a
+            # second full-window chat-title traversal solely to close a menu.
+            self._close_sender_surface(main_window, expected_chat=None)
+
+    def _read_wechat_profile_identity(
+        self,
+        x: int,
+        y: int,
+        *,
+        main_window: Node,
+        expected_chat: str,
+        known_windows: set[str],
+        should_interrupt: Callable[[], bool] | None = None,
+    ) -> ProfileIdentity | None:
+        """Read a normal WeChat sender only from its left-click profile card."""
+
+        self._ensure_input().click(x, y)
+        # A normal profile card first exposes an empty top-level and fills its
+        # accessible children asynchronously.  Closing that shell after the
+        # old fixed 1.8 second deadline and reopening it repeatedly was both
+        # slower and less reliable than waiting for the already-open card.
+        appearance_deadline = time.monotonic() + 1.2
+        content_deadline: float | None = None
+        try:
+            while True:
+                now = time.monotonic()
+                deadline = content_deadline or appearance_deadline
+                if now >= deadline:
+                    return None
+                self._raise_if_interrupted(should_interrupt)
                 popups = [
                     window for window in self.accessibility.windows()
                     if window.identity not in known_windows
                     and window.identity != main_window.identity
                 ]
+                if popups and content_deadline is None:
+                    content_deadline = now + 4.0
                 for popup in popups:
                     identity = find_profile_identity(popup)
                     if identity:
                         return identity
                 self._sleep(0.08)
-            return None
         finally:
-            # A profile card must be explicitly dismissed and observed gone.
-            # Merely reactivating the main window is not sufficient.
-            self._dismiss_transients(main_window, expected_chat=expected_chat)
+            self._close_sender_surface(main_window, expected_chat=expected_chat)
+
+    def _close_sender_surface(
+        self, main_window: Node, *, expected_chat: str | None
+    ) -> None:
+        """Close and verify either framework-created sender surface."""
+
+        input_backend = self._ensure_input()
+        close_member_card = getattr(input_backend, "close_active_member_card", None)
+        if callable(close_member_card):
+            close_member_card()
+        self._dismiss_transients(main_window, expected_chat=expected_chat)
+
+    def _cached_enterprise_message_list(
+        self,
+        *,
+        root: Node,
+        chat: str | None,
+        domain: ConversationDomain,
+        organization: str | None,
+    ) -> Node | None:
+        """Return the live typed list captured by the immediately prior read."""
+
+        cached = self._message_list_cache
+        if (
+            cached is None
+            or not chat
+            or domain is not ConversationDomain.WECOM
+            or self._chat != chat
+            or self._chat_domain is not ConversationDomain.WECOM
+            or self._chat_organization != organization
+            or cached[0] != chat
+            or cached[1] != root.identity
+        ):
+            return None
+        message_list = cached[2]
+        if message_list.bounds is None or {
+            "defunct", "disabled", "offscreen"
+        } & message_list.states:
+            return None
+        return message_list
+
+    @staticmethod
+    def _raise_if_interrupted(
+        should_interrupt: Callable[[], bool] | None,
+    ) -> None:
+        if should_interrupt is not None and should_interrupt():
+            raise BackgroundOperationInterrupted(
+                "background UI read yielded to an outgoing send"
+            )
+
+    def _remember_conversation(
+        self,
+        key: str,
+        display_name: str,
+        domain: ConversationDomain,
+        organization: str | None,
+        chat_type: ChatType,
+    ) -> None:
+        if self._chat != key:
+            self._message_list_cache = None
+        self._chat = key
+        self._chat_display_name = display_name
+        self._chat_domain = domain
+        self._chat_organization = organization
+        self._chat_type = chat_type
 
     def _assert_clean_surface(
         self,
@@ -870,7 +1704,7 @@ class WeChatClient:
             raise ControlNotFound(
                 "an unexpected WeChat transient already exists; input locked without dismissing it"
             )
-        elif expected_chat and not self._is_chat_open(main_window, expected_chat):
+        elif expected_chat and not self._is_target_open(main_window, expected_chat):
             self._interaction_blocked = True
             raise ControlNotFound(
                 f"expected chat {expected_chat!r} is no longer open; input locked"
@@ -887,7 +1721,7 @@ class WeChatClient:
             if window.identity != main_window.identity
         ]
         if not extras:
-            if expected_chat and not self._is_chat_open(main_window, expected_chat):
+            if expected_chat and not self._is_target_open(main_window, expected_chat):
                 self._interaction_blocked = True
                 raise ControlNotFound(
                     f"expected chat {expected_chat!r} is no longer open; input locked"
@@ -924,7 +1758,7 @@ class WeChatClient:
         else:
             extras = [window for window in self.accessibility.windows()
                       if window.identity != main_window.identity]
-        if extras or (expected_chat and not self._is_chat_open(main_window, expected_chat)):
+        if extras or (expected_chat and not self._is_target_open(main_window, expected_chat)):
             self._interaction_blocked = True
             raise ControlNotFound(
                 "WeChat transient did not close cleanly or the active chat changed; input locked"

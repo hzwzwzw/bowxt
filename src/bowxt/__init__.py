@@ -14,10 +14,27 @@ from .errors import (
 )
 from .listener import MessageListener
 from .input import X11Clipboard
-from .models import ChatType, Direction, Message, MessageImage, MessageType, SendReceipt
+from .models import (
+    ConversationDomain,
+    ConversationRef,
+    ChatType,
+    Direction,
+    Message,
+    MessageImage,
+    MessageType,
+    SendReceipt,
+)
 from .safety import SafetyPolicy
 from .service import BowxtService, SyncMode
-from .store import AgentDelivery, AgentLog, SQLiteStore, StoredChat, StoredMessage
+from .store import (
+    AgentDelivery,
+    AgentLog,
+    AgentSchedule,
+    AgentTask,
+    SQLiteStore,
+    StoredChat,
+    StoredMessage,
+)
 
 BowxtClient = WeChatClient
 
@@ -27,12 +44,16 @@ __all__ = [
     "AgentClient",
     "AgentDelivery",
     "AgentLog",
+    "AgentSchedule",
+    "AgentTask",
     "BowxtClient",
     "BowxtError",
     "BowxtService",
     "ChatNotFound",
     "ChatType",
     "ControlNotFound",
+    "ConversationDomain",
+    "ConversationRef",
     "Direction",
     "MentionSelectionError",
     "Message",

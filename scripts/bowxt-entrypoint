@@ -7,6 +7,7 @@ install -d -m 0755 -o wechat -g wechat /home/wechat/Desktop /home/wechat/Downloa
 install -d -m 0700 -o wechat -g wechat /home/wechat/.local /home/wechat/.local/share
 install -d -m 0700 -o wechat -g wechat /home/wechat/.local/share/bowxt
 install -d -m 0755 -o wechat -g wechat /run/bowxt
+rm -f /run/bowxt/session.env
 
 runuser -u wechat -- env HOME=/home/wechat /usr/local/bin/bowxt-configure-fcitx5
 

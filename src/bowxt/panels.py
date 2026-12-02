@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import base64
 import json
+import re
 from typing import Any
 
 
@@ -47,7 +49,7 @@ def _validate_node(value: Any, depth: int, counter: list[int]) -> dict[str, Any]
     if counter[0] > PANEL_MAX_NODES:
         raise ValueError(f"panel tree must contain at most {PANEL_MAX_NODES} nodes")
     unknown = set(value) - {
-        "id", "label", "value", "meta", "tone", "expanded", "children"
+        "id", "label", "value", "meta", "tone", "expanded", "children", "image"
     }
     if unknown:
         raise ValueError(
@@ -75,6 +77,8 @@ def _validate_node(value: Any, depth: int, counter: list[int]) -> dict[str, Any]
         if not isinstance(value["expanded"], bool):
             raise ValueError("panel node expanded must be a boolean")
         node["expanded"] = value["expanded"]
+    if "image" in value:
+        node["image"] = _validate_image(value["image"])
     if "children" in value:
         children = value["children"]
         if not isinstance(children, list):
@@ -83,6 +87,29 @@ def _validate_node(value: Any, depth: int, counter: list[int]) -> dict[str, Any]
             _validate_node(child, depth + 1, counter) for child in children
         ]
     return node
+
+
+def _validate_image(value: Any) -> dict[str, str]:
+    """Accept only a bounded inline PNG; remote URLs and active content are forbidden."""
+
+    if not isinstance(value, dict) or set(value) - {"data_url", "alt"}:
+        raise ValueError("panel node image accepts only data_url and alt")
+    data_url = value.get("data_url")
+    if not isinstance(data_url, str):
+        raise ValueError("panel node image data_url must be a string")
+    match = re.fullmatch(r"data:image/png;base64,([A-Za-z0-9+/=]+)", data_url)
+    if not match:
+        raise ValueError("panel node image must be an inline PNG data URL")
+    try:
+        payload = base64.b64decode(match.group(1), validate=True)
+    except (ValueError, base64.binascii.Error) as exc:
+        raise ValueError("panel node image contains invalid base64") from exc
+    if not payload.startswith(b"\x89PNG\r\n\x1a\n") or len(payload) > 160_000:
+        raise ValueError("panel node image must be a valid PNG no larger than 160000 bytes")
+    return {
+        "data_url": data_url,
+        "alt": _text(value.get("alt", "图片"), "panel node image alt", maximum=200),
+    }
 
 
 def _text(value: Any, field: str, *, maximum: int, allow_empty: bool = False) -> str:

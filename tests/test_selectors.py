@@ -4,11 +4,15 @@ from bowxt.models import Rect
 from bowxt.selectors import (
     ProfileIdentity,
     find_editor,
+    find_enterprise_back_button,
+    find_enter_wechat_button,
     find_mention_candidate,
     find_message_list,
     find_profile_name,
     find_profile_identity,
     find_search_box,
+    find_session_list,
+    find_session_row,
     visible_message_nodes,
 )
 
@@ -21,6 +25,75 @@ class SelectorTests(unittest.TestCase):
         self.assertIs(find_message_list(root), message_list)
         self.assertEqual(find_search_box(root).identity, "search")
         self.assertEqual(find_editor(root).identity, "editor")
+
+    def test_visible_enterprise_sessions_beat_hidden_outer_session_tree(self):
+        hidden = FakeNode(
+            "list",
+            "会话",
+            attributes={"id": "session_list"},
+            token="hidden-outer",
+            nodes=[FakeNode("list item", "柯基服务队 1条未读")],
+        )
+        inner = FakeNode(
+            "list",
+            "柯基服务队",
+            bounds=Rect(20, 100, 210, 600),
+            token="visible-enterprise",
+            nodes=[FakeNode(
+                "list item", "26夏3 徐子航: [让我看看] 12:14",
+                bounds=Rect(20, 100, 210, 68), token="inner-chat",
+            )],
+        )
+        messages = FakeNode(
+            "list", "消息", bounds=Rect(240, 100, 700, 600), token="messages",
+            nodes=[
+                FakeNode("list item", f"消息 {index}", bounds=Rect(250, 110 + index * 50, 650, 45))
+                for index in range(8)
+            ],
+        )
+        root = FakeNode(
+            "frame", "微信", bounds=Rect(0, 0, 960, 860), nodes=[hidden, inner, messages]
+        )
+
+        self.assertIs(find_session_list(root), inner)
+        self.assertEqual(find_session_row(inner, "26夏3").identity, "inner-chat")
+
+    def test_enterprise_back_button_may_be_deeply_nested_by_qt(self):
+        sessions = FakeNode(
+            "list", "柯基服务队", bounds=Rect(20, 100, 210, 600), token="sessions"
+        )
+        button = FakeNode(
+            "push button", "返回", bounds=Rect(20, 64, 210, 36), token="back"
+        )
+        nested = button
+        for index in range(13):
+            nested = FakeNode("panel", nodes=[nested], token=f"wrapper-{index}")
+        root = FakeNode(
+            "frame", "微信", bounds=Rect(0, 0, 960, 860), nodes=[sessions, nested]
+        )
+
+        self.assertIs(find_enterprise_back_button(root, sessions), button)
+
+    def test_enter_wechat_requires_one_exact_visible_button(self):
+        button = FakeNode(
+            "push button",
+            "进入微信",
+            bounds=Rect(360, 510, 240, 56),
+            token="enter-wechat",
+        )
+        root = FakeNode(
+            "frame", "微信", bounds=Rect(0, 0, 960, 700), nodes=[button]
+        )
+        self.assertIs(find_enter_wechat_button(root), button)
+
+        root.nodes.append(FakeNode(
+            "button", "进入微信", bounds=Rect(360, 580, 240, 56)
+        ))
+        self.assertIsNone(find_enter_wechat_button(root))
+        root.nodes = [FakeNode(
+            "label", "进入微信", bounds=Rect(360, 510, 240, 56)
+        )]
+        self.assertIsNone(find_enter_wechat_button(root))
 
     def test_finds_exact_mention_row_in_popup(self):
         root, _message_list = sample_tree()
@@ -97,6 +170,34 @@ class SelectorTests(unittest.TestCase):
             find_profile_identity(profile),
             ProfileIdentity(name="黄泽文", organization="柯基服务队"),
         )
+
+    def test_profile_identity_enumerates_the_profile_tree_once(self):
+        class CountingProfile(FakeNode):
+            child_reads = 0
+
+            def children(self):
+                self.child_reads += 1
+                return super().children()
+
+        profile = CountingProfile(
+            "filler",
+            bounds=Rect(435, 417, 328, 446),
+            token="counted-profile",
+            nodes=[
+                FakeNode("button", "黄泽文", bounds=Rect(483, 465, 60, 60)),
+                FakeNode("label", "企业信息", bounds=Rect(483, 595, 232, 19)),
+                FakeNode("label", "企业", bounds=Rect(483, 647, 65, 21)),
+                FakeNode("label", "柯基服务队", bounds=Rect(574, 647, 141, 21)),
+                FakeNode("button", "发消息", bounds=Rect(483, 756, 72, 59)),
+                FakeNode("button", "语音聊天", bounds=Rect(566, 756, 72, 59)),
+            ],
+        )
+
+        self.assertEqual(
+            find_profile_identity(profile),
+            ProfileIdentity(name="黄泽文", organization="柯基服务队"),
+        )
+        self.assertEqual(profile.child_reads, 1)
 
     def test_virtual_rows_outside_message_viewport_are_ignored(self):
         visible = FakeNode("list item", "当前消息", bounds=Rect(100, 120, 400, 50))

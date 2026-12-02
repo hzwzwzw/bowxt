@@ -14,8 +14,8 @@ from collections.abc import Callable, Iterable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from .models import ChatType
-from .store import AgentDelivery, AgentLog, StoredChat, StoredMessage
+from .models import ConversationDomain, ChatType
+from .store import AgentDelivery, AgentLog, AgentTask, StoredChat, StoredMessage
 
 
 class AgentAPIError(RuntimeError):
@@ -96,11 +96,21 @@ class AgentClient:
         self,
         name: str,
         chat_type: ChatType | str = ChatType.UNKNOWN,
+        *,
+        domain: ConversationDomain | str = ConversationDomain.WECHAT,
+        display_name: str | None = None,
+        organization: str | None = None,
     ) -> StoredChat:
         value = self._request(
             "POST",
             "/api/chats",
-            {"name": name, "chat_type": ChatType(chat_type).value},
+            {
+                "name": name,
+                "chat_type": ChatType(chat_type).value,
+                "domain": ConversationDomain(domain).value,
+                "display_name": display_name,
+                "organization": organization,
+            },
         )
         return _stored_chat(value["chat"])
 
@@ -179,6 +189,67 @@ class AgentClient:
             },
         )
         return _stored_message(value["message"])
+
+    def send_message(
+        self,
+        recipient: str,
+        text: str,
+        *,
+        domain: ConversationDomain | str | None = None,
+        mentions: Iterable[str] = (),
+        client_id: str | None = None,
+    ) -> StoredMessage:
+        """Send to an existing exact-name contact without creating a chat."""
+
+        value = self._request(
+            "POST",
+            "/api/messages/send",
+            {
+                "recipient": recipient,
+                "domain": (
+                    ConversationDomain(domain).value if domain is not None else None
+                ),
+                "text": text,
+                "mentions": list(mentions),
+                "client_id": client_id or f"agent-{uuid.uuid4().hex}",
+            },
+        )
+        return _stored_message(value["message"])
+
+    def claim_tasks(
+        self, *, limit: int = 1, lease_seconds: float = 900.0
+    ) -> list[AgentTask]:
+        consumer = urllib.parse.quote(self.consumer, safe="")
+        value = self._request(
+            "POST", f"/api/agents/{consumer}/tasks/claim",
+            {"limit": int(limit), "lease_seconds": float(lease_seconds)},
+        )
+        return [_agent_task(item) for item in value.get("tasks", [])]
+
+    def ack_task(self, task: AgentTask) -> None:
+        self._finish_task(task, "ack", {})
+
+    def nack_task(
+        self, task: AgentTask, error: str | BaseException = "", *, retry_delay: float = 30.0
+    ) -> None:
+        self._finish_task(
+            task, "nack", {"error": str(error), "retry_delay": float(retry_delay)}
+        )
+
+    def fail_task(self, task: AgentTask, error: str | BaseException = "") -> None:
+        """Finish a task as failed when retrying cannot make it succeed."""
+
+        self._finish_task(task, "fail", {"error": str(error)})
+
+    def _finish_task(self, task: AgentTask, action: str, body: dict[str, Any]) -> None:
+        if task.agent != self.consumer or not task.lease_token:
+            raise ValueError("task does not hold a lease for this consumer")
+        consumer = urllib.parse.quote(self.consumer, safe="")
+        task_id = urllib.parse.quote(task.id, safe="")
+        self._request(
+            "POST", f"/api/agents/{consumer}/tasks/{task_id}/{action}",
+            {"lease_token": task.lease_token, **body},
+        )
 
     def get_message(self, seq: int) -> StoredMessage:
         value = self._request("GET", f"/api/messages/{int(seq)}")
@@ -445,6 +516,9 @@ def _stored_chat(value: dict[str, Any]) -> StoredChat:
         id=int(value["id"]),
         name=str(value["name"]),
         chat_type=ChatType(value["chat_type"]),
+        domain=ConversationDomain(value.get("domain", "auto")),
+        display_name=str(value.get("display_name") or value["name"]),
+        organization=value.get("organization"),
         source=str(value["source"]),
         enabled=bool(value["enabled"]),
         created_at=str(value["created_at"]),
@@ -461,12 +535,16 @@ def _stored_message(value: dict[str, Any]) -> StoredMessage:
         chat_id=int(value["chat_id"]),
         chat=str(value["chat"]),
         chat_type=ChatType(value["chat_type"]),
+        chat_domain=ConversationDomain(value.get("chat_domain", "auto")),
+        chat_display_name=str(value.get("chat_display_name") or value["chat"]),
+        chat_organization=value.get("chat_organization"),
         sender=value.get("sender"),
         sender_organization=value.get("sender_organization"),
         content=str(value["content"]),
         message_type=str(value["message_type"]),
         direction=str(value["direction"]),
         timestamp=value.get("timestamp"),
+        received_at=str(value.get("received_at") or value["observed_at"]),
         observed_at=str(value["observed_at"]),
         is_at_me=bool(value["is_at_me"]),
         verified=value.get("verified"),
@@ -491,4 +569,18 @@ def _agent_log(value: dict[str, Any]) -> AgentLog:
         message=str(value["message"]),
         context=dict(value.get("context") or {}),
         created_at=str(value["created_at"]),
+    )
+
+
+def _agent_task(value: dict[str, Any]) -> AgentTask:
+    return AgentTask(
+        id=str(value["id"]), agent=str(value["agent"]),
+        schedule_id=value.get("schedule_id"), task_name=str(value["task_name"]),
+        payload=dict(value.get("payload") or {}), scheduled_for=str(value["scheduled_for"]),
+        available_at=str(value["available_at"]), status=str(value["status"]),
+        lease_token=value.get("lease_token"), lease_until=value.get("lease_until"),
+        attempts=int(value.get("attempts", 0)),
+        max_attempts=int(value.get("max_attempts", 3)),
+        last_error=value.get("last_error"),
+        created_at=str(value["created_at"]), completed_at=value.get("completed_at"),
     )

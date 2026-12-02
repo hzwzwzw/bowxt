@@ -106,9 +106,9 @@ class AtspiNode:
     @property
     def identity(self) -> str:
         pieces: list[str] = []
-        for key in ("id", "object-id", "automation-id", "class", "class-name"):
-            if self.attributes.get(key):
-                pieces.append(f"{key}={self.attributes[key]}")
+        # A D-Bus object path is both cheaper and more stable than repeatedly
+        # querying every accessibility attribute. Qt/AT-SPI nodes normally
+        # expose one, so prefer it before the slower fallback metadata.
         for attr in ("path", "object_path", "uniqueName"):
             try:
                 value = getattr(self.raw, attr)
@@ -116,6 +116,11 @@ class AtspiNode:
                     pieces.append(str(value))
             except Exception:
                 pass
+        if not pieces:
+            attributes = self.attributes
+            for key in ("id", "object-id", "automation-id", "class", "class-name"):
+                if attributes.get(key):
+                    pieces.append(f"{key}={attributes[key]}")
         if not pieces:
             rect = self.bounds
             pieces = [self.role, self.name, repr(rect)]

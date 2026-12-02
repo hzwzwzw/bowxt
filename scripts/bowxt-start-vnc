@@ -18,4 +18,4 @@ if [[ "${VNC_SCOPE:-window}" == window ]]; then
 fi
 
 exec x11vnc "${target[@]}" -forever -shared -nopw -listen 0.0.0.0 \
-  -rfbport 5900 -noshm -noxdamage -repeat
+  -rfbport 5900 -noshm -noxdamage -threads -repeat

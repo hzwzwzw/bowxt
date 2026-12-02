@@ -1,4 +1,5 @@
 import unittest
+import base64
 
 from bowxt.panels import validate_panel_document
 
@@ -25,6 +26,22 @@ class PanelProtocolTests(unittest.TestCase):
                 "version": 1,
                 "type": "tree",
                 "nodes": [{"label": "x", "html": "<script>alert(1)</script>"}],
+            })
+
+    def test_tree_protocol_accepts_only_bounded_inline_png_images(self):
+        png = b"\x89PNG\r\n\x1a\n" + b"test"
+        data_url = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+        value = validate_panel_document({
+            "version": 1,
+            "type": "tree",
+            "nodes": [{"label": "扫码", "image": {"data_url": data_url, "alt": "二维码"}}],
+        })
+        self.assertEqual(value["nodes"][0]["image"]["data_url"], data_url)
+        with self.assertRaisesRegex(ValueError, "inline PNG"):
+            validate_panel_document({
+                "version": 1,
+                "type": "tree",
+                "nodes": [{"label": "远程图片", "image": {"data_url": "https://example.com/x.png"}}],
             })
 
 

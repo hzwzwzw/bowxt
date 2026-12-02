@@ -8,9 +8,12 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .service import EventBroker
 from .panels import validate_panel_document
@@ -30,6 +33,7 @@ class AgentPlugin:
     secret_schema: tuple[dict[str, Any], ...]
     resources: tuple[str, ...]
     lifecycle: dict[str, Any]
+    tasks: tuple[dict[str, Any], ...]
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -41,6 +45,7 @@ class AgentPlugin:
             "config_schema": self.config_schema,
             "secret_schema": list(self.secret_schema),
             "lifecycle": self.lifecycle,
+            "tasks": list(self.tasks),
         }
 
 
@@ -119,6 +124,7 @@ class AgentPluginRegistry:
         secret_schema = value.get("secret_schema", [])
         resources = value.get("resources", [])
         lifecycle = value.get("lifecycle", {"owner": "bowxt"})
+        raw_tasks = value.get("tasks", [])
         if not isinstance(default_config, dict) or not isinstance(config_schema, dict):
             raise ValueError(f"Agent plugin {plugin_id} config metadata must be objects")
         if not isinstance(secret_schema, list) or not all(isinstance(item, dict) for item in secret_schema):
@@ -127,6 +133,39 @@ class AgentPluginRegistry:
             raise ValueError(f"Agent plugin {plugin_id} resources must be an array")
         if not isinstance(lifecycle, dict) or lifecycle.get("owner", "bowxt") != "bowxt":
             raise ValueError(f"Agent plugin {plugin_id} lifecycle owner must be bowxt")
+        if not isinstance(raw_tasks, list) or not all(isinstance(item, dict) for item in raw_tasks):
+            raise ValueError(f"Agent plugin {plugin_id} tasks must be an array")
+        tasks: list[dict[str, Any]] = []
+        task_ids: set[str] = set()
+        for item in raw_tasks:
+            task_id = SQLiteStore._validate_agent_name(item.get("id", ""), field="task id")
+            if task_id in task_ids:
+                raise ValueError(f"Agent plugin {plugin_id} repeats task {task_id}")
+            task_ids.add(task_id)
+            task: dict[str, Any] = {
+                "id": task_id,
+                "name": str(item.get("name", task_id)).strip() or task_id,
+                "description": str(item.get("description", "")).strip(),
+            }
+            if "ui_action" in item:
+                if not isinstance(item["ui_action"], bool):
+                    raise ValueError(
+                        f"Agent plugin {plugin_id} task {task_id} ui_action must be boolean"
+                    )
+                task["ui_action"] = item["ui_action"]
+            if "schedulable" in item:
+                if not isinstance(item["schedulable"], bool):
+                    raise ValueError(
+                        f"Agent plugin {plugin_id} task {task_id} schedulable must be boolean"
+                    )
+                task["schedulable"] = item["schedulable"]
+            if "confirm" in item:
+                task["confirm"] = str(item["confirm"])[:500]
+            if "panel_id" in item:
+                task["panel_id"] = SQLiteStore._validate_agent_name(
+                    item["panel_id"], field="panel id"
+                )
+            tasks.append(task)
         root = path.parent.resolve()
         for resource in resources:
             source = (root / resource).resolve()
@@ -144,6 +183,7 @@ class AgentPluginRegistry:
             secret_schema=tuple(secret_schema),
             resources=tuple(resources),
             lifecycle=lifecycle,
+            tasks=tuple(tasks),
         )
 
 
@@ -167,6 +207,18 @@ class AgentManager:
         self.data_root.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._processes: dict[str, _ProcessRecord] = {}
+        self._scheduler_stop = threading.Event()
+        self._scheduler_thread: threading.Thread | None = None
+
+    def start_scheduler(self) -> None:
+        with self._lock:
+            if self._scheduler_thread and self._scheduler_thread.is_alive():
+                return
+            self._scheduler_stop.clear()
+            self._scheduler_thread = threading.Thread(
+                target=self._schedule_loop, name="bowxt-agent-scheduler", daemon=True
+            )
+            self._scheduler_thread.start()
 
     def start_autostart(self) -> None:
         for instance in self.store.list_agent_instances():
@@ -177,6 +229,10 @@ class AgentManager:
                     self._log(instance.id, "error", f"自动启动失败：{exc}", "process_start_failed")
 
     def close(self) -> None:
+        self._scheduler_stop.set()
+        thread = self._scheduler_thread
+        if thread and thread.is_alive():
+            thread.join(timeout=2)
         for instance_id in list(self._processes):
             self.stop(instance_id)
 
@@ -214,7 +270,124 @@ class AgentManager:
             panel.as_dict(include_document=False)
             for panel in self.store.list_agent_panels(value.id)
         ]
+        result["schedules"] = [
+            item.as_dict() for item in self.store.list_agent_schedules(value.id)
+        ]
+        result["recent_tasks"] = [
+            item.as_dict() for item in self.store.list_agent_tasks(value.id, limit=20)
+        ]
         return result
+
+    def create_schedule(
+        self, agent: str, task_name: str, name: str, *, schedule_id: str | None = None,
+        timezone_name: str = "Asia/Shanghai", hour: int, minute: int,
+        days_of_week: tuple[int, ...] = (), payload: dict[str, Any] | None = None,
+        enabled: bool = True,
+    ) -> dict[str, Any]:
+        instance = self.store.get_agent_instance(agent)
+        self._require_plugin_task(instance.plugin_id, task_name, require_schedulable=True)
+        self._timezone(timezone_name)
+        schedule = self.store.create_agent_schedule(
+            schedule_id or f"schedule-{uuid.uuid4().hex}", instance.id, task_name, name,
+            timezone_name=timezone_name, hour=hour, minute=minute,
+            days_of_week=days_of_week, payload=payload, enabled=enabled,
+        )
+        self._publish(instance.id)
+        return schedule.as_dict()
+
+    def update_schedule(self, schedule_id: str, **changes: Any) -> dict[str, Any]:
+        current = self.store.get_agent_schedule(schedule_id)
+        if changes.get("timezone_name") is not None:
+            self._timezone(str(changes["timezone_name"]))
+        value = self.store.update_agent_schedule(schedule_id, **changes)
+        self._publish(current.agent)
+        return value.as_dict()
+
+    def delete_schedule(self, schedule_id: str) -> None:
+        current = self.store.get_agent_schedule(schedule_id)
+        self.store.delete_agent_schedule(schedule_id)
+        self._publish(current.agent)
+
+    def run_task(
+        self, agent: str, task_name: str, payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        instance = self.store.get_agent_instance(agent)
+        self._require_plugin_task(instance.plugin_id, task_name)
+        task = self.store.enqueue_agent_task(instance.id, task_name, payload or {})
+        self._log(instance.id, "info", f"任务 {task_name} 已加入队列", "task_queued",
+                  {"task_id": task.id, "task_name": task_name})
+        self._publish(instance.id)
+        return task.as_dict()
+
+    def run_schedule_now(
+        self, schedule_id: str, payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        schedule = self.store.get_agent_schedule(schedule_id)
+        merged = dict(schedule.payload)
+        if payload:
+            merged.update(payload)
+        return self.run_task(schedule.agent, schedule.task_name, merged)
+
+    def _schedule_loop(self) -> None:
+        while not self._scheduler_stop.is_set():
+            for schedule in self.store.list_agent_schedules():
+                if not schedule.enabled:
+                    continue
+                try:
+                    self._enqueue_due(schedule)
+                except Exception as exc:
+                    self._log(schedule.agent, "error", f"定时任务检查失败：{exc}",
+                              "schedule_error", {"schedule_id": schedule.id})
+            self._scheduler_stop.wait(10)
+
+    def _enqueue_due(self, schedule) -> None:
+        zone = self._timezone(schedule.timezone)
+        local_now = datetime.now(timezone.utc).astimezone(zone)
+        candidate = local_now.replace(
+            hour=schedule.hour, minute=schedule.minute, second=0, microsecond=0
+        )
+        if candidate > local_now:
+            candidate -= timedelta(days=1)
+        allowed_days = set(schedule.days_of_week)
+        while allowed_days and candidate.weekday() not in allowed_days:
+            candidate -= timedelta(days=1)
+        occurrence = candidate.astimezone(timezone.utc)
+        if schedule.last_enqueued_for:
+            last = datetime.fromisoformat(schedule.last_enqueued_for).astimezone(timezone.utc)
+            if occurrence <= last:
+                return
+        payload = dict(schedule.payload)
+        payload.setdefault("scheduled_local_date", candidate.date().isoformat())
+        task = self.store.enqueue_agent_task(
+            schedule.agent, schedule.task_name, payload,
+            scheduled_for=occurrence, schedule_id=schedule.id,
+        )
+        self._log(schedule.agent, "info", f"定时任务 {schedule.name} 已到期并进入队列",
+                  "schedule_queued", {"schedule_id": schedule.id, "task_id": task.id})
+        self._publish(schedule.agent)
+
+    def _require_plugin_task(
+        self,
+        plugin_id: str,
+        task_name: str,
+        *,
+        require_schedulable: bool = False,
+    ) -> None:
+        plugin = self.registry.get(plugin_id)
+        task = next(
+            (item for item in plugin.tasks if item["id"] == str(task_name)), None
+        )
+        if task is None:
+            raise ValueError(f"Agent plugin {plugin_id} does not declare task {task_name}")
+        if require_schedulable and task.get("schedulable", True) is False:
+            raise ValueError(f"Agent plugin {plugin_id} task {task_name} cannot be scheduled")
+
+    @staticmethod
+    def _timezone(name: str) -> ZoneInfo:
+        try:
+            return ZoneInfo(str(name))
+        except ZoneInfoNotFoundError as exc:
+            raise ValueError(f"unknown timezone {name}") from exc
 
     def publish_panel(
         self,
@@ -372,7 +545,11 @@ class AgentManager:
             selected = set(policy["chat_ids"])
             return [chat for chat in chats if chat.id in selected]
         patterns = [re.compile(item) for item in policy["patterns"]]
-        matched = lambda chat: any(pattern.search(chat.name) for pattern in patterns)
+        matched = lambda chat: any(
+            pattern.search(value)
+            for pattern in patterns
+            for value in (chat.name, chat.display_name)
+        )
         if mode == "regex_allow":
             return [chat for chat in chats if matched(chat)]
         return [chat for chat in chats if not matched(chat)]

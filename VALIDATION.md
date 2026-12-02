@@ -2,6 +2,10 @@
 
 验证日期：2026-08-20（Asia/Shanghai）
 
+本文记录旧 UI 后端的历史验证，不代表当前默认接收路径。2026-12-02 起默认使用每 15 秒
+只读数据库快照；当前配置、安全边界与数据库验证见 [DATABASE_BACKEND.md](DATABASE_BACKEND.md)
+和 [AGENT.md](AGENT.md)。下文“无数据库解密”等结论仅适用于当时的 UI 版本。
+
 ## 验证环境
 
 - 宿主：Fedora Linux / GNOME Wayland

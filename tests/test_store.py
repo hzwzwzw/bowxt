@@ -2,10 +2,18 @@ import tempfile
 import threading
 import unittest
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from bowxt.models import ChatType, Direction, Message, MessageImage, MessageType, SendReceipt
+from bowxt.models import (
+    ConversationDomain,
+    ChatType,
+    Direction,
+    Message,
+    MessageImage,
+    MessageType,
+    SendReceipt,
+)
 from bowxt.store import SQLiteStore
 
 
@@ -30,6 +38,26 @@ class SQLiteStoreTests(unittest.TestCase):
 
     def tearDown(self):
         self.temp.cleanup()
+
+    def test_same_display_name_is_distinct_across_wechat_and_wecom(self):
+        ordinary = self.store.upsert_chat(
+            "黄泽文",
+            ChatType.CONTACT,
+            domain=ConversationDomain.WECHAT,
+            display_name="黄泽文",
+        )
+        enterprise = self.store.upsert_chat(
+            "wecom://柯基服务队/黄泽文",
+            ChatType.CONTACT,
+            domain=ConversationDomain.WECOM,
+            display_name="黄泽文",
+            organization="柯基服务队",
+        )
+
+        self.assertNotEqual(ordinary.id, enterprise.id)
+        self.assertEqual(ordinary.display_name, enterprise.display_name)
+        self.assertEqual(ordinary.domain, ConversationDomain.WECHAT)
+        self.assertEqual(enterprise.domain, ConversationDomain.WECOM)
 
     def test_chats_and_messages_survive_reopen_and_dedupe(self):
         first, created = self.store.save_message(incoming())
@@ -157,12 +185,22 @@ class SQLiteStoreTests(unittest.TestCase):
         self.assertEqual([item.content for item in recent], ["3", "4"])
         self.assertEqual([item.content for item in older], ["1", "2"])
 
-    def test_message_history_filters_by_effective_message_time(self):
+    def test_message_history_filters_by_bowxt_received_time(self):
+        stored = []
         for message_id, hour in (("outside", 9), ("inside-a", 10), ("inside-b", 11)):
-            self.store.save_message(replace(
+            item, _ = self.store.save_message(replace(
                 incoming(message_id, chat="历史群", content=message_id),
-                timestamp=datetime(2026, 8, 20, hour, 0, tzinfo=timezone.utc),
+                # Deliberately keep the UI timestamp outside the query window:
+                # history must use Bowxt receipt time instead.
+                timestamp=datetime(2020, 1, 1, hour, 0, tzinfo=timezone.utc),
             ))
+            stored.append((item.seq, hour))
+        with self.store._database() as db:
+            for seq, hour in stored:
+                db.execute(
+                    "UPDATE messages SET received_at = ? WHERE seq = ?",
+                    (datetime(2026, 8, 20, hour, 0, tzinfo=timezone.utc).isoformat(), seq),
+                )
         chat = self.store.list_chats()[0]
         values = self.store.message_history(
             chat.id,
@@ -334,6 +372,35 @@ class SQLiteStoreTests(unittest.TestCase):
         self.assertEqual(reverse_second.seq, reverse_third.seq)
         self.assertEqual(reverse_third.message_id, "reverse-timed")
 
+    def test_timestamp_variant_does_not_merge_an_old_repeated_message(self):
+        timed = incoming("old-timed", chat="周期消息群", content="每周重复的完整通知")
+        first, _ = self.store.save_message(timed)
+        with self.store._database() as db:
+            db.execute(
+                "UPDATE messages SET received_at = ? WHERE seq = ?",
+                (
+                    (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat(),
+                    first.seq,
+                ),
+            )
+        repeated = Message(
+            id="new-untimed",
+            chat=timed.chat,
+            content=timed.content,
+            type=timed.type,
+            direction=timed.direction,
+            sender=timed.sender,
+            timestamp=None,
+            chat_type=timed.chat_type,
+            raw={"visible_occurrence": 0},
+        )
+
+        second, created = self.store.save_message(repeated)
+
+        self.assertTrue(created)
+        self.assertNotEqual(first.seq, second.seq)
+        self.assertEqual(len(self.store.get_messages(first.chat_id)), 2)
+
     def test_sender_enrichment_updates_existing_group_message_in_place(self):
         timestamp = datetime(2026, 8, 19, 12, 8, tzinfo=timezone.utc)
         without_sender = Message(
@@ -366,6 +433,7 @@ class SQLiteStoreTests(unittest.TestCase):
         self.assertTrue(created)
         self.assertFalse(created_again)
         self.assertEqual(same.seq, first.seq)
+        self.assertEqual(same.received_at, first.received_at)
         self.assertEqual(same.sender, "群成员")
         self.assertEqual(same.sender_organization, "示例组织")
         self.assertTrue(self.store.sender_profile_checked(same.seq))

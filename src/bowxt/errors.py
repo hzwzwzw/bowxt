@@ -28,3 +28,7 @@ class SafetyLimitExceeded(BowxtError):
 
 class ServicePaused(BowxtError):
     """The UI worker is paused and must not read from or write to WeChat."""
+
+
+class BackgroundOperationInterrupted(BowxtError):
+    """A read-only/background UI operation yielded to an outgoing send."""

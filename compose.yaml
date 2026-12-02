@@ -9,6 +9,8 @@ services:
       args:
         WECHAT_VERSION: 4.1.1.8
         WECHAT_SHA256: c9765e87ee5133bf4bb50d585c1814fafd995e3fb0da62c5ed07259b43dada7b
+        WECOM_CLI_VERSION: 1.1.0
+        WECOM_CLI_SHA256: 8da74fecd9b89a92876e72d663dad5e436c771c91bb051d99b2eb63a1d889516
     container_name: bowxt
     hostname: bowxt
     environment:
@@ -18,7 +20,9 @@ services:
       VNC_SCOPE: "${VNC_SCOPE:-window}"
       BOWXT_POLL_GAP: "${BOWXT_POLL_GAP:-1.5}"
       BOWXT_ACTION_DELAY: "${BOWXT_ACTION_DELAY:-0.12}"
-      BOWXT_SYNC_MODE: "${BOWXT_SYNC_MODE:-polling}"
+      BOWXT_SYNC_MODE: "${BOWXT_SYNC_MODE:-database}"
+      BOWXT_DATABASE_KEYS: "${BOWXT_DATABASE_KEYS:-/home/wechat/.local/share/bowxt/database-keys.json}"
+      BOWXT_AUTO_ENTER_WECHAT: "${BOWXT_AUTO_ENTER_WECHAT:-1}"
       BOWXT_UIA_SENDER: "${BOWXT_UIA_SENDER:-1}"
       BOWXT_MY_NAMES: "${BOWXT_MY_NAMES:-}"
       BOWXT_AGENT_PLUGIN_DIRS: "/opt/bowxt-agents:/home/wechat/.local/share/bowxt/plugins"
@@ -30,6 +34,7 @@ services:
     volumes:
       - wechat-home:/home/wechat
       - ${BOWXT_AGENT_PLUGIN_HOST_DIR:-../kjfwd-bot}:/opt/bowxt-agents/kjfwd-bot:ro,z
+      - ${BOWXT_SECRETARY_PLUGIN_HOST_DIR:-../bowxt-secretary}:/opt/bowxt-agents/bowxt-secretary:ro,z
     shm_size: "1gb"
     restart: unless-stopped
     security_opt:

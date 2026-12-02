@@ -15,6 +15,13 @@ from .service import BowxtService, SyncMode
 from .store import SQLiteStore
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().casefold() not in {"0", "false", "no", "off"}
+
+
 def _check_process() -> bool:
     result = subprocess.run(["pgrep", "-x", "wechat"], capture_output=True, check=False)
     return result.returncode == 0
@@ -74,6 +81,15 @@ def main(argv: list[str] | None = None) -> int:
     doctor_parser.add_argument(
         "--reveal-text", action="store_true", help="show control text (may expose private messages)"
     )
+    config_parser = sub.add_parser(
+        "database-config", help="verify and install a private key JSON read from stdin"
+    )
+    config_parser.add_argument(
+        "--output", default=os.environ.get(
+            "BOWXT_DATABASE_KEYS", "/home/wechat/.local/share/bowxt/database-keys.json"
+        ), help="private runtime key path (never a repository file)",
+    )
+    config_parser.add_argument("--replace", action="store_true", help="explicitly rotate existing keys")
     read_parser = sub.add_parser("read", help="print currently visible messages as JSON Lines")
     read_parser.add_argument("chat")
     read_parser.add_argument("--type", choices=[item.value for item in ChatType], default="unknown")
@@ -106,10 +122,29 @@ def main(argv: list[str] | None = None) -> int:
     serve_parser.add_argument(
         "--sync-mode",
         choices=[item.value for item in SyncMode],
-        default=os.environ.get("BOWXT_SYNC_MODE", SyncMode.POLLING.value),
+        default=os.environ.get("BOWXT_SYNC_MODE", SyncMode.DATABASE.value),
+    )
+    serve_parser.add_argument(
+        "--auto-enter-wechat",
+        action=argparse.BooleanOptionalAction,
+        default=_env_bool("BOWXT_AUTO_ENTER_WECHAT", True),
+        help="click an exact visible 进入微信 button during startup (default: enabled)",
     )
     args = parser.parse_args(argv)
 
+    if args.command == "database-config":
+        from .database_config import configure_database
+
+        try:
+            summary = configure_database(sys.stdin, args.output, replace=args.replace)
+        except (ValueError, OSError):
+            print("Database configuration failed; check JSON format, private destination, "
+                  "account path, validated keys and database dependencies. Existing keys were not changed.",
+                  file=sys.stderr)
+            return 1
+        print(json.dumps(summary))
+        print("Restart the bowxt web service to load the configuration.")
+        return 0
     if args.command == "doctor":
         return doctor(tree=args.tree, reveal_text=args.reveal_text)
     if args.command == "read":
@@ -147,6 +182,7 @@ def main(argv: list[str] | None = None) -> int:
             poll_gap=args.poll_gap,
             action_delay=args.action_delay,
             sync_mode=args.sync_mode,
+            auto_enter_wechat=args.auto_enter_wechat,
         )
         serve(service, host=args.host, port=args.port)
         return 0

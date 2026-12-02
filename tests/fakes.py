@@ -47,12 +47,26 @@ class FakeAccessibility:
 class FakeInput:
     def __init__(self):
         self.events = []
+        self.click_options = []
 
     def focus_wechat(self):
         self.events.append(("focus",))
 
-    def click(self, x, y, *, count=1):
+    def click(
+        self,
+        x,
+        y,
+        *,
+        count=1,
+        allow_wechat_window_change=False,
+    ):
         self.events.append(("click", x, y, count))
+        self.click_options.append({
+            "allow_wechat_window_change": allow_wechat_window_change,
+        })
+
+    def right_click(self, x, y):
+        self.events.append(("right_click", x, y))
 
     def shortcut(self, *keys):
         self.events.append(("shortcut", *keys))

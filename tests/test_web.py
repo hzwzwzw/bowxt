@@ -1,19 +1,45 @@
 import tempfile
 import threading
 import unittest
+import urllib.parse
 import urllib.request
 import urllib.error
 import base64
 import io
 import json
+import signal
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from PIL import Image
 
 from bowxt.models import ChatType, Direction, Message, MessageImage, MessageType
 from bowxt.service import BowxtService
 from bowxt.store import SQLiteStore
-from bowxt.web import BowxtHTTPServer
+from bowxt.web import BowxtHTTPServer, serve
+
+
+class WebLifecycleTests(unittest.TestCase):
+    def test_sigterm_closes_managed_agents_before_exit(self):
+        service = Mock()
+        server = Mock()
+        server.agent_manager = Mock()
+        previous = signal.getsignal(signal.SIGTERM)
+
+        def terminate_during_serve(*, poll_interval):
+            self.assertEqual(poll_interval, 0.5)
+            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+
+        server.serve_forever.side_effect = terminate_during_serve
+        with patch("bowxt.web.BowxtHTTPServer", return_value=server):
+            serve(service)
+
+        server.agent_manager.start_scheduler.assert_called_once_with()
+        server.agent_manager.start_autostart.assert_called_once_with()
+        server.server_close.assert_called_once_with()
+        service.stop.assert_called_once_with()
+        self.assertIs(signal.getsignal(signal.SIGTERM), previous)
 
 
 class WebTests(unittest.TestCase):
@@ -47,6 +73,10 @@ class WebTests(unittest.TestCase):
         self.assertIn("reconnect=1&amp;reconnect_delay=1000", body)
         self.assertIn('id="simulate-receive"', body)
         self.assertIn('id="simulation-dialog"', body)
+        self.assertEqual(
+            response.headers["Content-Security-Policy"],
+            "default-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self' data:",
+        )
         self.assertEqual(response.headers.get_content_type(), "text/html")
 
     def test_chat_api_creates_and_lists_chat(self):
@@ -61,6 +91,26 @@ class WebTests(unittest.TestCase):
         with urllib.request.urlopen(self.base + "/api/chats", timeout=2) as response:
             body = response.read().decode()
         self.assertIn('"name":"contact-b"', body)
+
+    def test_chat_api_canonicalizes_enterprise_department_route(self):
+        request = urllib.request.Request(
+            self.base + "/api/chats",
+            data=json.dumps({
+                "name": "26夏3",
+                "chat_type": "group",
+                "domain": "wecom",
+                "organization": "柯基服务队",
+            }, ensure_ascii=False).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=2) as response:
+            chat = json.loads(response.read())["chat"]
+
+        self.assertEqual(chat["name"], "柯基服务队-26夏3")
+        self.assertEqual(chat["display_name"], "26夏3")
+        self.assertEqual(chat["domain"], "wecom")
+        self.assertEqual(chat["conversation_key"], "wecom://柯基服务队/26夏3")
 
     def test_simulated_chat_injection_wakes_agent_without_wechat_login(self):
         create = urllib.request.Request(
@@ -387,11 +437,13 @@ class WebTests(unittest.TestCase):
             direction=Direction.INCOMING,
             chat_type=ChatType.GROUP,
         ))
+        now = datetime.now(timezone.utc)
+        query = urllib.parse.urlencode({
+            "since": (now - timedelta(days=1)).isoformat(),
+            "until": (now + timedelta(days=1)).isoformat(),
+        })
         with urllib.request.urlopen(
-            self.base
-            + f"/api/chats/{stored.chat_id}/history"
-            + "?since=2026-08-01T00%3A00%3A00%2B00%3A00"
-            + "&until=2026-08-31T00%3A00%3A00%2B00%3A00",
+            self.base + f"/api/chats/{stored.chat_id}/history?{query}",
             timeout=2,
         ) as response:
             history = json.loads(response.read())

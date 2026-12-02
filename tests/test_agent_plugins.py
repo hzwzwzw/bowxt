@@ -36,6 +36,13 @@ class AgentPluginTests(unittest.TestCase):
             "default_config": {"chats": ["a"]},
             "resources": ["prompts"],
             "secret_schema": [{"name": "API_KEY", "label": "key"}],
+            "tasks": [
+                {"id": "daily_report", "name": "日报", "description": "生成日报"},
+                {
+                    "id": "refresh_auth", "name": "更新鉴权", "ui_action": True,
+                    "schedulable": False, "panel_id": "auth-status", "confirm": "确认更新？",
+                },
+            ],
         }), encoding="utf-8")
         self.store = SQLiteStore(self.root / "messages.db")
         self.manager = AgentManager(
@@ -87,6 +94,34 @@ class AgentPluginTests(unittest.TestCase):
         self.manager.start("worker")
         with self.assertRaisesRegex(ValueError, "stop the Agent"):
             self.manager.update("worker", config={"changed": True})
+
+    def test_declared_task_can_be_scheduled_and_run_now(self):
+        self.manager.create("demo-agent", "scheduler", "Scheduler")
+        schedule = self.manager.create_schedule(
+            "scheduler", "daily_report", "每天日报",
+            schedule_id="daily-2230", timezone_name="Asia/Shanghai",
+            hour=22, minute=30, payload={"source": "test"},
+        )
+        self.assertEqual(schedule["task_name"], "daily_report")
+        self.assertEqual(schedule["hour"], 22)
+        task = self.manager.run_schedule_now(
+            "daily-2230", {"date": "2026-08-23"}
+        )
+        self.assertEqual(task["status"], "pending")
+        self.assertEqual(task["payload"], {"source": "test", "date": "2026-08-23"})
+
+        with self.assertRaisesRegex(ValueError, "does not declare task"):
+            self.manager.run_task("scheduler", "unknown_task")
+
+        action = self.manager.registry.get("demo-agent").as_dict()["tasks"][1]
+        self.assertTrue(action["ui_action"])
+        self.assertFalse(action["schedulable"])
+        self.assertEqual(action["panel_id"], "auth-status")
+        with self.assertRaisesRegex(ValueError, "cannot be scheduled"):
+            self.manager.create_schedule(
+                "scheduler", "refresh_auth", "错误的定时鉴权",
+                hour=0, minute=0,
+            )
 
     def test_running_instance_can_save_and_restart_with_permissions(self):
         first = self.store.upsert_chat("客户一群")

@@ -12,11 +12,18 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-from .models import ChatType, Direction, Message, SendReceipt
+from .models import ConversationDomain, ChatType, Direction, Message, SendReceipt
 
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+_TIMESTAMP_VARIANT_RECONCILE_WINDOW = timedelta(minutes=5)
+
+
+def _timestamp_variant_cutoff() -> str:
+    return (datetime.now(timezone.utc) - _TIMESTAMP_VARIANT_RECONCILE_WINDOW).isoformat()
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +31,9 @@ class StoredChat:
     id: int
     name: str
     chat_type: ChatType
+    domain: ConversationDomain
+    display_name: str
+    organization: str | None
     source: str
     enabled: bool
     created_at: str
@@ -34,7 +44,15 @@ class StoredChat:
     def as_dict(self) -> dict[str, Any]:
         value = asdict(self)
         value["chat_type"] = self.chat_type.value
+        value["domain"] = self.domain.value
+        value["conversation_key"] = self.conversation_key
         return value
+
+    @property
+    def conversation_key(self) -> str:
+        if self.domain is ConversationDomain.WECOM:
+            return f"wecom://{self.organization or ''}/{self.display_name}"
+        return f"{self.domain.value}://{self.display_name}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,12 +62,16 @@ class StoredMessage:
     chat_id: int
     chat: str
     chat_type: ChatType
+    chat_domain: ConversationDomain
+    chat_display_name: str
+    chat_organization: str | None
     sender: str | None
     sender_organization: str | None
     content: str
     message_type: str
     direction: str
     timestamp: str | None
+    received_at: str
     observed_at: str
     is_at_me: bool
     verified: bool | None
@@ -66,6 +88,15 @@ class StoredMessage:
     def as_dict(self) -> dict[str, Any]:
         value = asdict(self)
         value["chat_type"] = self.chat_type.value
+        value["chat_domain"] = self.chat_domain.value
+        if self.chat_domain is ConversationDomain.WECOM:
+            value["conversation_key"] = (
+                f"wecom://{self.chat_organization or ''}/{self.chat_display_name}"
+            )
+        else:
+            value["conversation_key"] = (
+                f"{self.chat_domain.value}://{self.chat_display_name}"
+            )
         return value
 
 
@@ -142,6 +173,50 @@ class AgentPanel:
         return value
 
 
+@dataclass(frozen=True, slots=True)
+class AgentSchedule:
+    id: str
+    agent: str
+    task_name: str
+    name: str
+    timezone: str
+    hour: int
+    minute: int
+    days_of_week: tuple[int, ...]
+    payload: dict[str, Any]
+    enabled: bool
+    last_enqueued_for: str | None
+    created_at: str
+    updated_at: str
+
+    def as_dict(self) -> dict[str, Any]:
+        value = asdict(self)
+        value["days_of_week"] = list(self.days_of_week)
+        return value
+
+
+@dataclass(frozen=True, slots=True)
+class AgentTask:
+    id: str
+    agent: str
+    schedule_id: str | None
+    task_name: str
+    payload: dict[str, Any]
+    scheduled_for: str
+    available_at: str
+    status: str
+    lease_token: str | None
+    lease_until: str | None
+    attempts: int
+    max_attempts: int
+    last_error: str | None
+    created_at: str
+    completed_at: str | None
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
 class SQLiteStore:
     """Small durable store shared by the UI worker and HTTP threads.
 
@@ -181,10 +256,17 @@ class SQLiteStore:
         with self._schema_lock, self._database() as db:
             db.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS database_message_links (
+                    native_id TEXT PRIMARY KEY,
+                    message_seq INTEGER NOT NULL REFERENCES messages(seq) ON DELETE CASCADE
+                );
                 CREATE TABLE IF NOT EXISTS chats (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     name TEXT NOT NULL UNIQUE,
                     chat_type TEXT NOT NULL DEFAULT 'unknown',
+                    domain TEXT NOT NULL DEFAULT 'auto',
+                    display_name TEXT,
+                    organization TEXT,
                     source TEXT NOT NULL DEFAULT 'manual',
                     enabled INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL,
@@ -204,6 +286,7 @@ class SQLiteStore:
                     message_type TEXT NOT NULL,
                     direction TEXT NOT NULL,
                     timestamp TEXT,
+                    received_at TEXT NOT NULL,
                     observed_at TEXT NOT NULL,
                     is_at_me INTEGER NOT NULL DEFAULT 0,
                     verified INTEGER,
@@ -286,12 +369,71 @@ class SQLiteStore:
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (agent, panel_id)
                 );
+
+                CREATE TABLE IF NOT EXISTS agent_schedules (
+                    id TEXT PRIMARY KEY,
+                    agent TEXT NOT NULL REFERENCES agent_instances(id) ON DELETE CASCADE,
+                    task_name TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    timezone TEXT NOT NULL,
+                    hour INTEGER NOT NULL,
+                    minute INTEGER NOT NULL,
+                    days_of_week_json TEXT NOT NULL DEFAULT '[]',
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    last_enqueued_for TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_agent_schedules_agent
+                    ON agent_schedules(agent, enabled);
+
+                CREATE TABLE IF NOT EXISTS agent_tasks (
+                    id TEXT PRIMARY KEY,
+                    agent TEXT NOT NULL REFERENCES agent_instances(id) ON DELETE CASCADE,
+                    schedule_id TEXT REFERENCES agent_schedules(id) ON DELETE SET NULL,
+                    task_name TEXT NOT NULL,
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    scheduled_for TEXT NOT NULL,
+                    available_at TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    lease_token TEXT,
+                    lease_until TEXT,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    max_attempts INTEGER NOT NULL DEFAULT 3,
+                    last_error TEXT,
+                    created_at TEXT NOT NULL,
+                    completed_at TEXT,
+                    UNIQUE(schedule_id, scheduled_for)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_agent_tasks_claim
+                    ON agent_tasks(agent, status, available_at, lease_until, scheduled_for);
                 """
             )
             columns = {
                 str(row["name"])
                 for row in db.execute("PRAGMA table_info(messages)").fetchall()
             }
+            chat_columns = {
+                str(row["name"])
+                for row in db.execute("PRAGMA table_info(chats)").fetchall()
+            }
+            if "domain" not in chat_columns:
+                db.execute(
+                    "ALTER TABLE chats ADD COLUMN domain TEXT NOT NULL DEFAULT 'auto'"
+                )
+            if "display_name" not in chat_columns:
+                db.execute("ALTER TABLE chats ADD COLUMN display_name TEXT")
+            if "organization" not in chat_columns:
+                db.execute("ALTER TABLE chats ADD COLUMN organization TEXT")
+            db.execute(
+                "UPDATE chats SET display_name = name WHERE display_name IS NULL OR display_name = ''"
+            )
+            db.execute(
+                "UPDATE chats SET domain = 'simulation' WHERE source = 'simulation'"
+            )
             if "delivery_status" not in columns:
                 db.execute(
                     "ALTER TABLE messages ADD COLUMN delivery_status TEXT NOT NULL DEFAULT 'observed'"
@@ -307,6 +449,19 @@ class SQLiteStore:
                     "ALTER TABLE messages ADD COLUMN "
                     "sender_profile_checked INTEGER NOT NULL DEFAULT 0"
                 )
+            if "received_at" not in columns:
+                # SQLite cannot add a non-null column without a synthetic
+                # default. Backfill legacy rows from the closest historical
+                # value we have, then treat received_at as required in code.
+                db.execute("ALTER TABLE messages ADD COLUMN received_at TEXT")
+            db.execute(
+                "UPDATE messages SET received_at = observed_at "
+                "WHERE received_at IS NULL OR received_at = ''"
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_received "
+                "ON messages(received_at)"
+            )
             image_columns = {
                 "image_path": "TEXT",
                 "image_mime_type": "TEXT",
@@ -340,6 +495,27 @@ class SQLiteStore:
                     "'{\"read\":{\"mode\":\"all\",\"chat_ids\":[],\"patterns\":[]},"
                     "\"write\":{\"mode\":\"all\",\"chat_ids\":[],\"patterns\":[]}}'"
                 )
+            task_columns = {
+                str(row["name"])
+                for row in db.execute("PRAGMA table_info(agent_tasks)").fetchall()
+            }
+            if "max_attempts" not in task_columns:
+                db.execute(
+                    "ALTER TABLE agent_tasks ADD COLUMN "
+                    "max_attempts INTEGER NOT NULL DEFAULT 3"
+                )
+            # Older bowxt versions allowed scheduled tasks to be retried forever.
+            # Preserve them for audit, but make already exhausted work terminal
+            # before any Agent can claim it again after this migration.
+            db.execute(
+                """UPDATE agent_tasks
+                   SET status = 'failed', lease_token = NULL, lease_until = NULL,
+                       completed_at = COALESCE(completed_at, ?),
+                       last_error = COALESCE(last_error, 'maximum attempts exceeded')
+                   WHERE status IN ('pending', 'leased')
+                     AND attempts >= max_attempts""",
+                (_utc_now(),),
+            )
             db.execute(
                 """CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_chat_client_id
                    ON messages(chat_id, client_id) WHERE client_id IS NOT NULL"""
@@ -351,22 +527,38 @@ class SQLiteStore:
         chat_type: ChatType | str = ChatType.UNKNOWN,
         *,
         source: str = "manual",
+        domain: ConversationDomain | str = ConversationDomain.AUTO,
+        display_name: str | None = None,
+        organization: str | None = None,
     ) -> StoredChat:
         clean_name = " ".join(str(name).split())
         if not clean_name:
             raise ValueError("chat name must not be empty")
         kind = ChatType(chat_type)
+        conversation_domain = ConversationDomain(domain)
+        clean_display_name = " ".join(str(display_name or clean_name).split())
+        clean_organization = " ".join(str(organization or "").split()) or None
+        if conversation_domain is ConversationDomain.WECOM and not clean_organization:
+            raise ValueError("wecom conversations require an organization")
         now = _utc_now()
         with self._database() as db:
             db.execute(
                 """
-                INSERT INTO chats(name, chat_type, source, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO chats(
+                    name, chat_type, domain, display_name, organization,
+                    source, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(name) DO UPDATE SET
                     chat_type = CASE
                         WHEN excluded.chat_type = 'unknown' THEN chats.chat_type
                         ELSE excluded.chat_type
                     END,
+                    domain = CASE
+                        WHEN excluded.domain = 'auto' THEN chats.domain
+                        ELSE excluded.domain
+                    END,
+                    display_name = COALESCE(NULLIF(excluded.display_name, ''), chats.display_name),
+                    organization = COALESCE(excluded.organization, chats.organization),
                     source = CASE
                         WHEN chats.source = 'simulation' THEN chats.source
                         WHEN excluded.source = 'simulation' THEN excluded.source
@@ -376,7 +568,10 @@ class SQLiteStore:
                     enabled = 1,
                     updated_at = excluded.updated_at
                 """,
-                (clean_name, kind.value, source, now, now),
+                (
+                    clean_name, kind.value, conversation_domain.value,
+                    clean_display_name, clean_organization, source, now, now,
+                ),
             )
             row = db.execute("SELECT * FROM chats WHERE name = ?", (clean_name,)).fetchone()
         assert row is not None
@@ -398,10 +593,11 @@ class SQLiteStore:
             with self._database() as db:
                 cursor = db.execute(
                     """
-                    INSERT INTO chats(name, chat_type, source, created_at, updated_at)
-                    VALUES (?, ?, 'simulation', ?, ?)
+                    INSERT INTO chats(
+                        name, chat_type, domain, display_name, source, created_at, updated_at
+                    ) VALUES (?, ?, 'simulation', ?, 'simulation', ?, ?)
                     """,
-                    (clean_name, kind.value, now, now),
+                    (clean_name, kind.value, clean_name, now, now),
                 )
                 row = db.execute(
                     "SELECT * FROM chats WHERE id = ?", (int(cursor.lastrowid),)
@@ -477,7 +673,7 @@ class SQLiteStore:
             rows = db.execute(
                 """
                 SELECT content FROM messages
-                WHERE chat_id = ? AND direction = 'incoming' AND observed_at >= ?
+                WHERE chat_id = ? AND direction = 'incoming' AND received_at >= ?
                   AND content LIKE '%引用 %的消息%'
                 ORDER BY seq DESC LIMIT 200
                 """,
@@ -499,28 +695,83 @@ class SQLiteStore:
         )
         return match.group(1).strip() if match else None
 
-    def save_message(self, message: Message) -> tuple[StoredMessage, bool]:
-        chat = self.upsert_chat(message.chat, message.chat_type, source="observed")
+    def save_message(
+        self,
+        message: Message,
+        *,
+        force_new: bool = False,
+        target_seq: int | None = None,
+    ) -> tuple[StoredMessage, bool]:
+        """Persist one visible message.
+
+        ``force_new`` is reserved for a message proven to be after the last
+        known row in an unread viewport. It bypasses the weak-identity
+        reconciliation paths that would otherwise merge two short messages
+        with the same content and shared WeChat time separator.
+
+        ``target_seq`` lets a later sender/image UI read enrich the exact row
+        that originally queued the job. The visible parser ID can legitimately
+        change after sender discovery, so re-running global dedupe here would
+        risk updating an older lookalike instead.
+        """
+
+        if force_new and target_seq is not None:
+            raise ValueError("force_new and target_seq cannot be combined")
+        if force_new and message.direction is not Direction.INCOMING:
+            raise ValueError("only incoming messages can be force-created")
+        chat = self.upsert_chat(
+            message.chat,
+            message.chat_type,
+            source="observed",
+            domain=message.chat_domain,
+            display_name=message.chat_display_name,
+            organization=message.chat_organization,
+        )
         timestamp = message.timestamp.isoformat() if message.timestamp else None
-        observed_at = _utc_now()
+        received_at = _utc_now()
+        observed_at = received_at
         raw = json.dumps(dict(message.raw), ensure_ascii=False, default=str)
-        sender_profile_checked = int(message.raw.get("sender_source") == "profile_uia")
+        sender_profile_checked = int(
+            message.raw.get("sender_source") in {"profile_uia", "context_menu_at", "database"}
+        )
         image_values = (None, None, None, None, None, None)
         replace_image = False
         replaced_image_path: str | None = None
         with self._database() as db:
-            existing = db.execute(
-                "SELECT seq FROM messages WHERE chat_id = ? AND message_id = ?",
-                (chat.id, message.id),
-            ).fetchone()
+            if target_seq is None:
+                existing = db.execute(
+                    "SELECT seq, raw_json FROM messages WHERE chat_id = ? AND message_id = ?",
+                    (chat.id, message.id),
+                ).fetchone()
+            else:
+                existing = db.execute(
+                    "SELECT seq, raw_json FROM messages WHERE chat_id = ? AND seq = ?",
+                    (chat.id, int(target_seq)),
+                ).fetchone()
+                if existing is None:
+                    raise KeyError(f"unknown message seq {target_seq} for chat {chat.id}")
+                # Sender/image enrichment re-reads the original visible row,
+                # whose parser metadata does not contain durable identity
+                # fields added during first persistence. Keep those fields so
+                # subsequent viewport-order matching can still recognize the
+                # exact sequence-anchored row.
+                try:
+                    existing_raw = json.loads(str(existing["raw_json"] or "{}"))
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    existing_raw = {}
+                raw = json.dumps(
+                    {**existing_raw, **dict(message.raw)},
+                    ensure_ascii=False,
+                    default=str,
+                )
             created = existing is None
-            if created and message.direction is Direction.OUTGOING:
+            if created and not force_new and message.direction is Direction.OUTGOING:
                 cutoff = (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat()
                 local = db.execute(
                     """
                     SELECT seq FROM messages
                     WHERE chat_id = ? AND message_id LIKE 'local:%'
-                      AND direction = 'outgoing' AND content = ? AND observed_at >= ?
+                      AND direction = 'outgoing' AND content = ? AND received_at >= ?
                     ORDER BY seq DESC LIMIT 1
                     """,
                     (chat.id, message.content, cutoff),
@@ -532,7 +783,7 @@ class SQLiteStore:
                     )
                     existing = local
                     created = False
-            if existing is None:
+            if existing is None and not force_new:
                 # Sender enrichment may arrive after the same group bubble was
                 # first stored without a sender. Re-key that row in place so a
                 # profile-card result updates the Web IM instead of creating a
@@ -569,7 +820,7 @@ class SQLiteStore:
                             existing = candidate
                             created = False
                             break
-            if existing is None:
+            if existing is None and not force_new:
                 # Qt can virtualize away the time separator at the top of the
                 # list while leaving the same message row visible. Reconcile
                 # that timestamp/no-timestamp form instead of persisting a
@@ -581,6 +832,7 @@ class SQLiteStore:
                     SELECT seq, message_id, sender, timestamp, raw_json FROM messages
                     WHERE chat_id = ? AND content = ? AND direction = ?
                       AND message_type = ?
+                      AND received_at >= ?
                       AND ((timestamp IS NULL AND ? IS NOT NULL)
                            OR (timestamp IS NOT NULL AND ? IS NULL))
                     ORDER BY seq DESC LIMIT 20
@@ -590,6 +842,7 @@ class SQLiteStore:
                         message.content,
                         message.direction.value,
                         message.type.value,
+                        _timestamp_variant_cutoff(),
                         timestamp,
                         timestamp,
                     ),
@@ -651,10 +904,10 @@ class SQLiteStore:
                     INSERT INTO messages(
                         message_id, chat_id, sender, sender_organization,
                         sender_profile_checked, content, message_type,
-                        direction, timestamp, observed_at, is_at_me, raw_json,
+                        direction, timestamp, received_at, observed_at, is_at_me, raw_json,
                         image_path, image_mime_type, image_width, image_height,
                         image_sha256, image_source
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         message.id,
@@ -666,6 +919,7 @@ class SQLiteStore:
                         message.type.value,
                         message.direction.value,
                         timestamp,
+                        received_at,
                         observed_at,
                         int(message.is_at_me),
                         raw,
@@ -724,7 +978,7 @@ class SQLiteStore:
                         """,
                         (*image_values, seq),
                     )
-            message_at = timestamp or (observed_at if created else None)
+            message_at = received_at if created else None
             if message_at is not None:
                 db.execute(
                     """
@@ -743,7 +997,9 @@ class SQLiteStore:
                     (observed_at, chat.id),
                 )
             row = db.execute(
-                """SELECT m.*, c.name AS chat, c.chat_type AS chat_type
+                """SELECT m.*, c.name AS chat, c.chat_type AS chat_type,
+                       c.domain AS chat_domain, c.display_name AS chat_display_name,
+                       c.organization AS chat_organization
                    FROM messages m JOIN chats c ON c.id = m.chat_id WHERE m.seq = ?""",
                 (seq,),
             ).fetchone()
@@ -751,6 +1007,118 @@ class SQLiteStore:
         if replaced_image_path:
             self._delete_image_if_unreferenced(replaced_image_path)
         return self._message_from_row(row), created
+
+    def message_sequences(
+        self,
+        chat_id: int,
+        message_ids: Iterable[str],
+    ) -> dict[str, int]:
+        """Return exact durable sequences for a visible viewport snapshot."""
+
+        values = tuple(dict.fromkeys(str(value) for value in message_ids if value))
+        if not values:
+            return {}
+        placeholders = ",".join("?" for _ in values)
+        with self._database() as db:
+            rows = db.execute(
+                f"SELECT message_id, seq FROM messages "
+                f"WHERE chat_id = ? AND message_id IN ({placeholders})",
+                (int(chat_id), *values),
+            ).fetchall()
+        return {str(row["message_id"]): int(row["seq"]) for row in rows}
+
+    def match_message_sequence(
+        self,
+        chat_id: int,
+        message: Message,
+    ) -> tuple[int, str | None] | None:
+        """Locate the row that normal weak-identity reconciliation would use.
+
+        The service uses this read-only preview to detect impossible viewport
+        ordering before ``save_message`` merges a newly arrived short reply
+        into an older lookalike. The returned identity source distinguishes a
+        previously sequence-anchored row from ordinary insertion order.
+        """
+
+        timestamp = message.timestamp.isoformat() if message.timestamp else None
+        occurrence = int(message.raw.get("visible_occurrence", 0) or 0)
+
+        def result(row: sqlite3.Row | None) -> tuple[int, str | None] | None:
+            if row is None:
+                return None
+            try:
+                raw = json.loads(str(row["raw_json"] or "{}"))
+            except (TypeError, ValueError, json.JSONDecodeError):
+                raw = {}
+            return int(row["seq"]), (
+                str(raw["identity_source"])
+                if raw.get("identity_source")
+                else None
+            )
+
+        with self._database() as db:
+            exact = db.execute(
+                "SELECT seq, raw_json FROM messages "
+                "WHERE chat_id = ? AND message_id = ?",
+                (int(chat_id), message.id),
+            ).fetchone()
+            if exact is not None:
+                return result(exact)
+
+            if message.sender:
+                candidates = db.execute(
+                    """
+                    SELECT seq, raw_json FROM messages
+                    WHERE chat_id = ? AND content = ? AND direction = ?
+                      AND message_type = ? AND sender IS NULL
+                      AND ((timestamp = ?) OR (timestamp IS NULL AND ? IS NULL))
+                    ORDER BY seq DESC LIMIT 20
+                    """,
+                    (
+                        int(chat_id), message.content, message.direction.value,
+                        message.type.value, timestamp, timestamp,
+                    ),
+                ).fetchall()
+                for candidate in candidates:
+                    try:
+                        raw = json.loads(str(candidate["raw_json"] or "{}"))
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        raw = {}
+                    if int(raw.get("visible_occurrence", 0) or 0) == occurrence:
+                        return result(candidate)
+
+            candidates = db.execute(
+                """
+                SELECT seq, sender, raw_json FROM messages
+                WHERE chat_id = ? AND content = ? AND direction = ?
+                  AND message_type = ?
+                  AND received_at >= ?
+                  AND ((timestamp IS NULL AND ? IS NOT NULL)
+                       OR (timestamp IS NOT NULL AND ? IS NULL))
+                ORDER BY seq DESC LIMIT 20
+                """,
+                (
+                    int(chat_id), message.content, message.direction.value,
+                    message.type.value, _timestamp_variant_cutoff(),
+                    timestamp, timestamp,
+                ),
+            ).fetchall()
+            for candidate in candidates:
+                sender_matches = (candidate["sender"] or "") == (message.sender or "")
+                sender_can_be_enriched = (
+                    message.chat_type is ChatType.GROUP
+                    and message.direction is Direction.INCOMING
+                    and (candidate["sender"] is None or message.sender is None)
+                )
+                if not sender_matches and not sender_can_be_enriched:
+                    continue
+                try:
+                    raw = json.loads(str(candidate["raw_json"] or "{}"))
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    raw = {}
+                if int(raw.get("visible_occurrence", 0) or 0) == occurrence:
+                    return result(candidate)
+        return None
 
     def sender_profile_checked(self, seq: int) -> bool:
         """Return whether a verified profile card was read for this row."""
@@ -764,9 +1132,50 @@ class SQLiteStore:
             raise KeyError(f"unknown message seq {seq}")
         return bool(row["sender_profile_checked"])
 
+    def save_database_message(self, message: Message) -> tuple[StoredMessage, bool]:
+        """Bind a native outgoing echo to the exact queued-send row.
+
+        A native ID remains durable even when UI confirmation later replaces
+        the queued row's visible message ID. Unlinked incoming native IDs never
+        use weak content/time deduplication.
+        """
+        target = None
+        with self._database() as db:
+            row = db.execute(
+                "SELECT message_seq FROM database_message_links WHERE native_id=?",
+                (message.id,),
+            ).fetchone()
+            if row is not None:
+                target = int(row[0])
+            if target is None and message.direction is Direction.OUTGOING:
+                # UI sends are serialized. Match the oldest unbound queue
+                # entry for this chat/content near the native send time.
+                row = db.execute(
+                    """SELECT m.seq FROM messages m JOIN chats c ON c.id=m.chat_id
+                    WHERE c.name=? AND m.content=? AND m.direction='outgoing'
+                      AND m.client_id IS NOT NULL
+                      AND m.delivery_status IN ('pending','unverified','sent')
+                      AND ABS(CAST(strftime('%s',COALESCE(m.timestamp,m.received_at,m.observed_at)) AS INTEGER)-?)<=120
+                      AND NOT EXISTS (SELECT 1 FROM database_message_links l WHERE l.message_seq=m.seq)
+                    ORDER BY m.seq LIMIT 1""",
+                    (message.chat, message.content, int(message.timestamp.timestamp())),
+                ).fetchone()
+                if row is not None:
+                    target = int(row[0])
+        stored, created = self.save_message(
+            message, target_seq=target,
+            force_new=target is None and message.direction is Direction.INCOMING,
+        )
+        with self._database() as db:
+            db.execute(
+                "INSERT OR IGNORE INTO database_message_links(native_id,message_seq) VALUES (?,?)",
+                (message.id, stored.seq),
+            )
+        return stored, created
+
     @staticmethod
     def _image_source_rank(source: str | None) -> int:
-        return {"window_pixels": 1, "viewer_clipboard": 2}.get(str(source or ""), 0)
+        return {"window_pixels": 1, "viewer_clipboard": 2, "database_original": 3}.get(str(source or ""), 0)
 
     def _delete_image_if_unreferenced(self, filename: str) -> None:
         if not re.fullmatch(r"[0-9a-f]{64}\.png", filename):
@@ -855,12 +1264,15 @@ class SQLiteStore:
                     """
                     INSERT INTO messages(
                         message_id, chat_id, sender, content, message_type,
-                        direction, timestamp, observed_at, is_at_me, verified,
+                        direction, timestamp, received_at, observed_at, is_at_me, verified,
                         delivery_status, delivery_error, client_id, raw_json
-                    ) VALUES (?, ?, 'self', ?, 'text', 'outgoing', ?, ?, 0, NULL,
+                    ) VALUES (?, ?, 'self', ?, 'text', 'outgoing', ?, ?, ?, 0, NULL,
                               'pending', NULL, ?, ?)
                     """,
-                    (message_id, chat.id, content, queued_at, queued_at, client_id, raw),
+                    (
+                        message_id, chat.id, content, queued_at, queued_at, queued_at,
+                        client_id, raw,
+                    ),
                 )
                 seq = int(cursor.lastrowid)
                 db.execute(
@@ -870,7 +1282,9 @@ class SQLiteStore:
             else:
                 seq = int(existing["seq"])
             row = db.execute(
-                """SELECT m.*, c.name AS chat, c.chat_type AS chat_type
+                """SELECT m.*, c.name AS chat, c.chat_type AS chat_type,
+                       c.domain AS chat_domain, c.display_name AS chat_display_name,
+                       c.organization AS chat_organization
                    FROM messages m JOIN chats c ON c.id = m.chat_id WHERE m.seq = ?""",
                 (seq,),
             ).fetchone()
@@ -884,12 +1298,22 @@ class SQLiteStore:
                 raise KeyError(f"unknown pending message seq {seq}")
             message_id = receipt.matched_message_id or str(current["message_id"])
             conflict = db.execute(
-                "SELECT seq FROM messages WHERE chat_id = ? AND message_id = ? AND seq != ?",
+                "SELECT seq, received_at, observed_at FROM messages "
+                "WHERE chat_id = ? AND message_id = ? AND seq != ?",
                 (int(current["chat_id"]), message_id, int(seq)),
             ).fetchone()
             if conflict is not None:
+                first_received_at = min(
+                    str(current["received_at"] or current["observed_at"]),
+                    str(conflict["received_at"] or conflict["observed_at"]),
+                )
                 db.execute("DELETE FROM messages WHERE seq = ?", (int(seq),))
                 seq = int(conflict["seq"])
+                db.execute(
+                    "UPDATE messages SET received_at = ? WHERE seq = ?",
+                    (first_received_at, seq),
+                )
+            updated_at = _utc_now()
             db.execute(
                 """
                 UPDATE messages SET message_id = ?, content = ?, timestamp = ?,
@@ -900,7 +1324,7 @@ class SQLiteStore:
                     message_id,
                     receipt.content,
                     receipt.sent_at.isoformat(),
-                    _utc_now(),
+                    updated_at,
                     int(receipt.verified),
                     "sent" if receipt.verified else "unverified",
                     int(seq),
@@ -908,10 +1332,16 @@ class SQLiteStore:
             )
             db.execute(
                 "UPDATE chats SET last_message_at = ?, last_error = NULL, updated_at = ? WHERE id = ?",
-                (receipt.sent_at.isoformat(), _utc_now(), int(current["chat_id"])),
+                (
+                    str(current["received_at"] or current["observed_at"]),
+                    updated_at,
+                    int(current["chat_id"]),
+                ),
             )
             row = db.execute(
-                """SELECT m.*, c.name AS chat, c.chat_type AS chat_type
+                """SELECT m.*, c.name AS chat, c.chat_type AS chat_type,
+                       c.domain AS chat_domain, c.display_name AS chat_display_name,
+                       c.organization AS chat_organization
                    FROM messages m JOIN chats c ON c.id = m.chat_id WHERE m.seq = ?""",
                 (int(seq),),
             ).fetchone()
@@ -925,7 +1355,9 @@ class SQLiteStore:
                 (str(error), int(seq)),
             )
             row = db.execute(
-                """SELECT m.*, c.name AS chat, c.chat_type AS chat_type
+                """SELECT m.*, c.name AS chat, c.chat_type AS chat_type,
+                       c.domain AS chat_domain, c.display_name AS chat_display_name,
+                       c.organization AS chat_organization
                    FROM messages m JOIN chats c ON c.id = m.chat_id WHERE m.seq = ?""",
                 (int(seq),),
             ).fetchone()
@@ -952,15 +1384,16 @@ class SQLiteStore:
                     """
                     INSERT INTO messages(
                         message_id, chat_id, sender, content, message_type,
-                        direction, timestamp, observed_at, is_at_me, verified,
+                        direction, timestamp, received_at, observed_at, is_at_me, verified,
                         delivery_status, delivery_error, raw_json
-                    ) VALUES (?, ?, 'self', ?, 'text', 'outgoing', ?, ?, 0, ?, ?, NULL, '{}')
+                    ) VALUES (?, ?, 'self', ?, 'text', 'outgoing', ?, ?, ?, 0, ?, ?, NULL, '{}')
                     """,
                     (
                         message_id,
                         chat.id,
                         receipt.content,
                         receipt.sent_at.isoformat(),
+                        observed_at,
                         observed_at,
                         int(receipt.verified),
                         "sent" if receipt.verified else "unverified",
@@ -980,10 +1413,12 @@ class SQLiteStore:
                 )
             db.execute(
                 "UPDATE chats SET last_message_at = ?, last_error = NULL, updated_at = ? WHERE id = ?",
-                (receipt.sent_at.isoformat(), observed_at, chat.id),
+                (observed_at, observed_at, chat.id),
             )
             stored = db.execute(
-                """SELECT m.*, c.name AS chat, c.chat_type AS chat_type
+                """SELECT m.*, c.name AS chat, c.chat_type AS chat_type,
+                       c.domain AS chat_domain, c.display_name AS chat_display_name,
+                       c.organization AS chat_organization
                    FROM messages m JOIN chats c ON c.id = m.chat_id WHERE m.seq = ?""",
                 (seq,),
             ).fetchone()
@@ -1001,7 +1436,9 @@ class SQLiteStore:
         with self._database() as db:
             rows = db.execute(
                 """
-                SELECT m.*, c.name AS chat, c.chat_type AS chat_type
+                SELECT m.*, c.name AS chat, c.chat_type AS chat_type,
+                       c.domain AS chat_domain, c.display_name AS chat_display_name,
+                       c.organization AS chat_organization
                 FROM messages m JOIN chats c ON c.id = m.chat_id
                 WHERE m.chat_id = ? AND m.seq > ?
                 ORDER BY m.seq ASC LIMIT ?
@@ -1015,7 +1452,9 @@ class SQLiteStore:
         with self._database() as db:
             rows = db.execute(
                 """
-                SELECT m.*, c.name AS chat, c.chat_type AS chat_type
+                SELECT m.*, c.name AS chat, c.chat_type AS chat_type,
+                       c.domain AS chat_domain, c.display_name AS chat_display_name,
+                       c.organization AS chat_organization
                 FROM messages m JOIN chats c ON c.id = m.chat_id
                 ORDER BY m.seq DESC LIMIT ?
                 """,
@@ -1028,7 +1467,9 @@ class SQLiteStore:
         with self._database() as db:
             rows = db.execute(
                 """
-                SELECT m.*, c.name AS chat, c.chat_type AS chat_type
+                SELECT m.*, c.name AS chat, c.chat_type AS chat_type,
+                       c.domain AS chat_domain, c.display_name AS chat_display_name,
+                       c.organization AS chat_organization
                 FROM messages m JOIN chats c ON c.id = m.chat_id
                 WHERE m.chat_id = ? ORDER BY m.seq DESC LIMIT ?
                 """,
@@ -1049,7 +1490,9 @@ class SQLiteStore:
         with self._database() as db:
             rows = db.execute(
                 """
-                SELECT m.*, c.name AS chat, c.chat_type AS chat_type
+                SELECT m.*, c.name AS chat, c.chat_type AS chat_type,
+                       c.domain AS chat_domain, c.display_name AS chat_display_name,
+                       c.organization AS chat_organization
                 FROM messages m JOIN chats c ON c.id = m.chat_id
                 WHERE m.chat_id = ? AND m.seq < ?
                 ORDER BY m.seq DESC LIMIT ?
@@ -1065,7 +1508,9 @@ class SQLiteStore:
         with self._database() as db:
             rows = db.execute(
                 """
-                SELECT m.*, c.name AS chat, c.chat_type AS chat_type
+                SELECT m.*, c.name AS chat, c.chat_type AS chat_type,
+                       c.domain AS chat_domain, c.display_name AS chat_display_name,
+                       c.organization AS chat_organization
                 FROM messages m JOIN chats c ON c.id = m.chat_id
                 WHERE m.seq > ? ORDER BY m.seq ASC LIMIT ?
                 """,
@@ -1088,11 +1533,13 @@ class SQLiteStore:
         with self._database() as db:
             rows = db.execute(
                 """
-                SELECT m.*, c.name AS chat, c.chat_type AS chat_type
+                SELECT m.*, c.name AS chat, c.chat_type AS chat_type,
+                       c.domain AS chat_domain, c.display_name AS chat_display_name,
+                       c.organization AS chat_organization
                 FROM messages m JOIN chats c ON c.id = m.chat_id
                 WHERE m.chat_id = ? AND m.seq > ?
-                  AND julianday(COALESCE(m.timestamp, m.observed_at)) >= julianday(?)
-                  AND julianday(COALESCE(m.timestamp, m.observed_at)) <= julianday(?)
+                  AND julianday(m.received_at) >= julianday(?)
+                  AND julianday(m.received_at) <= julianday(?)
                 ORDER BY m.seq ASC LIMIT ?
                 """,
                 (int(chat_id), int(after_seq), since, until, bounded_limit),
@@ -1103,7 +1550,9 @@ class SQLiteStore:
         with self._database() as db:
             row = db.execute(
                 """
-                SELECT m.*, c.name AS chat, c.chat_type AS chat_type
+                SELECT m.*, c.name AS chat, c.chat_type AS chat_type,
+                       c.domain AS chat_domain, c.display_name AS chat_display_name,
+                       c.organization AS chat_organization
                 FROM messages m JOIN chats c ON c.id = m.chat_id
                 WHERE m.seq = ?
                 """,
@@ -1188,6 +1637,8 @@ class SQLiteStore:
             rows = db.execute(
                 f"""
                 SELECT m.*, c.name AS chat, c.chat_type AS chat_type,
+                       c.domain AS chat_domain, c.display_name AS chat_display_name,
+                       c.organization AS chat_organization,
                        COALESCE(d.attempts, 0) AS delivery_attempts
                 FROM messages m
                 JOIN chats c ON c.id = m.chat_id
@@ -1560,6 +2011,291 @@ class SQLiteStore:
                 (panel.agent, panel.panel_id),
             )
 
+    def create_agent_schedule(
+        self,
+        schedule_id: str,
+        agent: str,
+        task_name: str,
+        name: str,
+        *,
+        timezone_name: str,
+        hour: int,
+        minute: int,
+        days_of_week: Iterable[int] = (),
+        payload: dict[str, Any] | None = None,
+        enabled: bool = True,
+    ) -> AgentSchedule:
+        clean_id = self._validate_agent_name(schedule_id, field="schedule id")
+        clean_agent = self._validate_agent_name(agent, field="agent")
+        clean_task = self._validate_agent_name(task_name, field="task name")
+        clean_name = " ".join(str(name).split())
+        if not clean_name or len(clean_name) > 80:
+            raise ValueError("schedule name must be between 1 and 80 characters")
+        clean_timezone = str(timezone_name).strip()
+        if not clean_timezone or len(clean_timezone) > 80:
+            raise ValueError("timezone must be between 1 and 80 characters")
+        clean_hour, clean_minute = int(hour), int(minute)
+        if not 0 <= clean_hour <= 23 or not 0 <= clean_minute <= 59:
+            raise ValueError("schedule hour/minute is out of range")
+        clean_days = tuple(sorted(set(int(item) for item in days_of_week)))
+        if any(item < 0 or item > 6 for item in clean_days):
+            raise ValueError("days_of_week must use integers 0 through 6")
+        clean_payload = self._validate_json_object(payload or {}, field="schedule payload")
+        now = _utc_now()
+        with self._database() as db:
+            try:
+                db.execute(
+                    """
+                    INSERT INTO agent_schedules(
+                        id, agent, task_name, name, timezone, hour, minute,
+                        days_of_week_json, payload_json, enabled, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        clean_id, clean_agent, clean_task, clean_name, clean_timezone,
+                        clean_hour, clean_minute, json.dumps(clean_days),
+                        json.dumps(clean_payload, ensure_ascii=False), int(bool(enabled)), now, now,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError("schedule id already exists or Agent is unknown") from exc
+        return self.get_agent_schedule(clean_id)
+
+    def list_agent_schedules(self, agent: str | None = None) -> list[AgentSchedule]:
+        parameters: tuple[Any, ...] = ()
+        where = ""
+        if agent is not None:
+            where = "WHERE agent = ?"
+            parameters = (self._validate_agent_name(agent, field="agent"),)
+        with self._database() as db:
+            rows = db.execute(
+                f"SELECT * FROM agent_schedules {where} ORDER BY created_at ASC", parameters
+            ).fetchall()
+        return [self._agent_schedule_from_row(row) for row in rows]
+
+    def get_agent_schedule(self, schedule_id: str) -> AgentSchedule:
+        clean_id = self._validate_agent_name(schedule_id, field="schedule id")
+        with self._database() as db:
+            row = db.execute("SELECT * FROM agent_schedules WHERE id = ?", (clean_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"unknown agent schedule {clean_id}")
+        return self._agent_schedule_from_row(row)
+
+    def update_agent_schedule(
+        self, schedule_id: str, *, name: str | None = None,
+        timezone_name: str | None = None, hour: int | None = None,
+        minute: int | None = None, days_of_week: Iterable[int] | None = None,
+        payload: dict[str, Any] | None = None, enabled: bool | None = None,
+    ) -> AgentSchedule:
+        current = self.get_agent_schedule(schedule_id)
+        next_name = current.name if name is None else " ".join(str(name).split())
+        next_timezone = current.timezone if timezone_name is None else str(timezone_name).strip()
+        next_hour = current.hour if hour is None else int(hour)
+        next_minute = current.minute if minute is None else int(minute)
+        next_days = current.days_of_week if days_of_week is None else tuple(
+            sorted(set(int(item) for item in days_of_week))
+        )
+        if not next_name or len(next_name) > 80 or not next_timezone or len(next_timezone) > 80:
+            raise ValueError("schedule name/timezone is invalid")
+        if not 0 <= next_hour <= 23 or not 0 <= next_minute <= 59:
+            raise ValueError("schedule hour/minute is out of range")
+        if any(item < 0 or item > 6 for item in next_days):
+            raise ValueError("days_of_week must use integers 0 through 6")
+        next_payload = current.payload if payload is None else self._validate_json_object(
+            payload, field="schedule payload"
+        )
+        next_enabled = current.enabled if enabled is None else bool(enabled)
+        with self._database() as db:
+            db.execute(
+                """
+                UPDATE agent_schedules SET name = ?, timezone = ?, hour = ?, minute = ?,
+                    days_of_week_json = ?, payload_json = ?, enabled = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (next_name, next_timezone, next_hour, next_minute, json.dumps(next_days),
+                 json.dumps(next_payload, ensure_ascii=False), int(next_enabled), _utc_now(), current.id),
+            )
+        return self.get_agent_schedule(current.id)
+
+    def delete_agent_schedule(self, schedule_id: str) -> None:
+        current = self.get_agent_schedule(schedule_id)
+        with self._database() as db:
+            db.execute("DELETE FROM agent_schedules WHERE id = ?", (current.id,))
+
+    def enqueue_agent_task(
+        self, agent: str, task_name: str, payload: dict[str, Any], *,
+        scheduled_for: datetime | None = None, schedule_id: str | None = None,
+        max_attempts: int = 3,
+    ) -> AgentTask:
+        clean_agent = self._validate_agent_name(agent, field="agent")
+        clean_task = self._validate_agent_name(task_name, field="task name")
+        clean_payload = self._validate_json_object(payload, field="task payload")
+        clean_max_attempts = int(max_attempts)
+        if not 1 <= clean_max_attempts <= 20:
+            raise ValueError("max_attempts must be between 1 and 20")
+        when = (scheduled_for or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+        task_id = f"task-{uuid.uuid4().hex}"
+        now = _utc_now()
+        with self._database() as db:
+            try:
+                db.execute(
+                    """
+                    INSERT INTO agent_tasks(
+                        id, agent, schedule_id, task_name, payload_json, scheduled_for,
+                        available_at, status, max_attempts, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                    """,
+                    (task_id, clean_agent, schedule_id, clean_task,
+                     json.dumps(clean_payload, ensure_ascii=False), when, now,
+                     clean_max_attempts, now),
+                )
+                if schedule_id:
+                    db.execute(
+                        "UPDATE agent_schedules SET last_enqueued_for = ?, updated_at = ? WHERE id = ?",
+                        (when, now, schedule_id),
+                    )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError("task occurrence already exists or Agent/schedule is unknown") from exc
+        return self.get_agent_task(task_id)
+
+    def list_agent_tasks(self, agent: str | None = None, *, limit: int = 100) -> list[AgentTask]:
+        bounded = min(max(int(limit), 1), 1000)
+        parameters: tuple[Any, ...] = (bounded,)
+        where = ""
+        if agent is not None:
+            where = "WHERE agent = ?"
+            parameters = (self._validate_agent_name(agent, field="agent"), bounded)
+        with self._database() as db:
+            rows = db.execute(
+                f"SELECT * FROM agent_tasks {where} ORDER BY created_at DESC LIMIT ?", parameters
+            ).fetchall()
+        return [self._agent_task_from_row(row) for row in rows]
+
+    def get_agent_task(self, task_id: str) -> AgentTask:
+        clean_id = self._validate_agent_name(task_id, field="task id")
+        with self._database() as db:
+            row = db.execute("SELECT * FROM agent_tasks WHERE id = ?", (clean_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"unknown agent task {clean_id}")
+        return self._agent_task_from_row(row)
+
+    def cancel_agent_task(self, task_id: str) -> AgentTask:
+        current = self.get_agent_task(task_id)
+        if current.status == "completed":
+            raise ValueError("completed task cannot be cancelled")
+        with self._database() as db:
+            db.execute(
+                """UPDATE agent_tasks SET status = 'cancelled', lease_token = NULL,
+                   lease_until = NULL, completed_at = ? WHERE id = ?""",
+                (_utc_now(), current.id),
+            )
+        return self.get_agent_task(current.id)
+
+    def claim_agent_tasks(
+        self, agent: str, *, limit: int = 1, lease_seconds: float = 300.0,
+    ) -> list[AgentTask]:
+        clean_agent = self._validate_agent_name(agent, field="agent")
+        bounded = min(max(int(limit), 1), 16)
+        lease = min(max(float(lease_seconds), 30.0), 7200.0)
+        now_dt = datetime.now(timezone.utc)
+        now, lease_until = now_dt.isoformat(), (now_dt + timedelta(seconds=lease)).isoformat()
+        claimed: list[str] = []
+        with self._database() as db:
+            rows = db.execute(
+                """
+                SELECT id FROM agent_tasks
+                WHERE agent = ? AND available_at <= ? AND (
+                    status = 'pending' OR (status = 'leased' AND lease_until <= ?)
+                ) AND attempts < max_attempts
+                ORDER BY scheduled_for ASC LIMIT ?
+                """, (clean_agent, now, now, bounded),
+            ).fetchall()
+            for row in rows:
+                token = uuid.uuid4().hex
+                cursor = db.execute(
+                    """
+                    UPDATE agent_tasks SET status = 'leased', lease_token = ?, lease_until = ?,
+                        attempts = attempts + 1 WHERE id = ? AND (
+                            status = 'pending' OR (status = 'leased' AND lease_until <= ?)
+                        ) AND attempts < max_attempts
+                    """, (token, lease_until, str(row["id"]), now),
+                )
+                if cursor.rowcount:
+                    claimed.append(str(row["id"]))
+        return [self.get_agent_task(item) for item in claimed]
+
+    def ack_agent_task(self, agent: str, task_id: str, lease_token: str) -> AgentTask:
+        return self._finish_agent_task(agent, task_id, lease_token, success=True)
+
+    def nack_agent_task(
+        self, agent: str, task_id: str, lease_token: str, *, error: str,
+        retry_delay: float = 30.0,
+    ) -> AgentTask:
+        return self._finish_agent_task(
+            agent, task_id, lease_token, success=False, error=error, retry_delay=retry_delay
+        )
+
+    def fail_agent_task(
+        self, agent: str, task_id: str, lease_token: str, *, error: str,
+    ) -> AgentTask:
+        """Finish a leased task as a terminal failure without retrying it."""
+
+        return self._finish_agent_task(
+            agent, task_id, lease_token, success=False, error=error, terminal=True
+        )
+
+    def _finish_agent_task(
+        self, agent: str, task_id: str, lease_token: str, *, success: bool,
+        error: str = "", retry_delay: float = 30.0, terminal: bool = False,
+    ) -> AgentTask:
+        clean_agent = self._validate_agent_name(agent, field="agent")
+        clean_id = self._validate_agent_name(task_id, field="task id")
+        token = self._validate_lease_token(lease_token)
+        now_dt = datetime.now(timezone.utc)
+        with self._database() as db:
+            if success:
+                cursor = db.execute(
+                    """UPDATE agent_tasks SET status = 'completed', lease_token = NULL,
+                       lease_until = NULL, completed_at = ?, last_error = NULL
+                       WHERE id = ? AND agent = ? AND status = 'leased' AND lease_token = ?""",
+                    (now_dt.isoformat(), clean_id, clean_agent, token),
+                )
+            else:
+                clean_error = str(error)[:20000]
+                current = db.execute(
+                    """SELECT attempts, max_attempts FROM agent_tasks
+                       WHERE id = ? AND agent = ? AND status = 'leased'
+                         AND lease_token = ?""",
+                    (clean_id, clean_agent, token),
+                ).fetchone()
+                if current is None:
+                    raise ValueError("task lease is stale or does not belong to Agent")
+                exhausted = int(current["attempts"]) >= int(current["max_attempts"])
+                if terminal or exhausted:
+                    cursor = db.execute(
+                        """UPDATE agent_tasks SET status = 'failed', lease_token = NULL,
+                           lease_until = NULL, completed_at = ?, last_error = ?
+                           WHERE id = ? AND agent = ? AND status = 'leased'
+                             AND lease_token = ?""",
+                        (now_dt.isoformat(), clean_error, clean_id, clean_agent, token),
+                    )
+                else:
+                    available = (
+                        now_dt + timedelta(
+                            seconds=min(max(float(retry_delay), 0), 86400)
+                        )
+                    ).isoformat()
+                    cursor = db.execute(
+                        """UPDATE agent_tasks SET status = 'pending', lease_token = NULL,
+                           lease_until = NULL, available_at = ?, last_error = ?
+                           WHERE id = ? AND agent = ? AND status = 'leased'
+                             AND lease_token = ?""",
+                        (available, clean_error, clean_id, clean_agent, token),
+                    )
+            if cursor.rowcount != 1:
+                raise ValueError("task lease is stale or does not belong to Agent")
+        return self.get_agent_task(clean_id)
+
     @staticmethod
     def default_agent_permissions() -> dict[str, Any]:
         return {
@@ -1669,11 +2405,47 @@ class SQLiteStore:
         )
 
     @staticmethod
+    def _agent_schedule_from_row(row: sqlite3.Row) -> AgentSchedule:
+        try:
+            days = json.loads(str(row["days_of_week_json"] or "[]"))
+            payload = json.loads(str(row["payload_json"] or "{}"))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            days, payload = [], {}
+        return AgentSchedule(
+            id=str(row["id"]), agent=str(row["agent"]), task_name=str(row["task_name"]),
+            name=str(row["name"]), timezone=str(row["timezone"]), hour=int(row["hour"]),
+            minute=int(row["minute"]), days_of_week=tuple(int(item) for item in days),
+            payload=payload if isinstance(payload, dict) else {}, enabled=bool(row["enabled"]),
+            last_enqueued_for=row["last_enqueued_for"], created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+    @staticmethod
+    def _agent_task_from_row(row: sqlite3.Row) -> AgentTask:
+        try:
+            payload = json.loads(str(row["payload_json"] or "{}"))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            payload = {}
+        return AgentTask(
+            id=str(row["id"]), agent=str(row["agent"]), schedule_id=row["schedule_id"],
+            task_name=str(row["task_name"]), payload=payload if isinstance(payload, dict) else {},
+            scheduled_for=str(row["scheduled_for"]), available_at=str(row["available_at"]),
+            status=str(row["status"]), lease_token=row["lease_token"],
+            lease_until=row["lease_until"], attempts=int(row["attempts"]),
+            max_attempts=int(row["max_attempts"]),
+            last_error=row["last_error"], created_at=str(row["created_at"]),
+            completed_at=row["completed_at"],
+        )
+
+    @staticmethod
     def _chat_from_row(row: sqlite3.Row) -> StoredChat:
         return StoredChat(
             id=int(row["id"]),
             name=str(row["name"]),
             chat_type=ChatType(row["chat_type"]),
+            domain=ConversationDomain(row["domain"]),
+            display_name=str(row["display_name"] or row["name"]),
+            organization=row["organization"],
             source=str(row["source"]),
             enabled=bool(row["enabled"]),
             created_at=str(row["created_at"]),
@@ -1690,12 +2462,16 @@ class SQLiteStore:
             chat_id=int(row["chat_id"]),
             chat=str(row["chat"]),
             chat_type=ChatType(row["chat_type"]),
+            chat_domain=ConversationDomain(row["chat_domain"]),
+            chat_display_name=str(row["chat_display_name"] or row["chat"]),
+            chat_organization=row["chat_organization"],
             sender=row["sender"],
             sender_organization=row["sender_organization"],
             content=str(row["content"]),
             message_type=str(row["message_type"]),
             direction=str(row["direction"]),
             timestamp=row["timestamp"],
+            received_at=str(row["received_at"] or row["observed_at"]),
             observed_at=str(row["observed_at"]),
             is_at_me=bool(row["is_at_me"]),
             verified=None if row["verified"] is None else bool(row["verified"]),

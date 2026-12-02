@@ -4,6 +4,8 @@ ARG DEBIAN_FRONTEND=noninteractive
 ARG WECHAT_URL=https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb
 ARG WECHAT_SHA256=c9765e87ee5133bf4bb50d585c1814fafd995e3fb0da62c5ed07259b43dada7b
 ARG WECHAT_VERSION=4.1.1.8
+ARG WECOM_CLI_VERSION=1.1.0
+ARG WECOM_CLI_SHA256=8da74fecd9b89a92876e72d663dad5e436c771c91bb051d99b2eb63a1d889516
 ARG BOWXT_VERSION=0.4.0
 ARG USER_UID=1000
 ARG USER_GID=1000
@@ -11,6 +13,7 @@ ARG USER_GID=1000
 LABEL org.opencontainers.image.title="bowxt reproducible WeChat desktop"
 LABEL org.opencontainers.image.version="${BOWXT_VERSION}"
 LABEL org.opencontainers.image.wechat.version="${WECHAT_VERSION}"
+LABEL org.opencontainers.image.wecom-cli.version="${WECOM_CLI_VERSION}"
 LABEL org.opencontainers.image.source="https://linux.weixin.qq.com/"
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -93,9 +96,21 @@ RUN apt-get update \
       libxcb-image0 \
       libxcb-keysyms1 \
       libxcb-render-util0 \
+      python3-docx \
       xvfb \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
+
+RUN set -eux; \
+    archive=/tmp/wecom-cli.tgz; \
+    curl --fail --location --retry 3 --retry-delay 2 \
+      "https://registry.npmjs.org/@wecom/cli-linux-x64/-/cli-linux-x64-${WECOM_CLI_VERSION}.tgz" \
+      --output "${archive}"; \
+    echo "${WECOM_CLI_SHA256}  ${archive}" | sha256sum --check --strict; \
+    tar -xzf "${archive}" -C /usr/local/bin --strip-components=2 package/bin/wecom-cli; \
+    chmod 0755 /usr/local/bin/wecom-cli; \
+    rm -f "${archive}"; \
+    wecom-cli --version
 
 RUN set -eux; \
     existing_group="$(getent group "${USER_GID}" | cut -d: -f1 || true)"; \
@@ -116,6 +131,7 @@ RUN set -eux; \
 COPY . /opt/bowxt
 RUN python3 -m venv --system-site-packages /opt/bowxt-venv \
     && /opt/bowxt-venv/bin/pip install --no-build-isolation --no-deps /opt/bowxt \
+    && /opt/bowxt-venv/bin/pip install 'cryptography>=43' 'zstandard>=0.23' 'imageio-ffmpeg>=0.6' \
     && /opt/bowxt-venv/bin/python -c 'import pyatspi, PIL, bowxt; print(bowxt.__version__)'
 
 COPY supervisord.conf /etc/supervisor/conf.d/bowxt.conf

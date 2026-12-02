@@ -21,6 +21,8 @@ class InputBackend(Protocol):
         self, x: int, y: int, *, count: int = 1, allow_wechat_window_change: bool = False
     ) -> None: ...
 
+    def right_click(self, x: int, y: int) -> None: ...
+
     def shortcut(self, *keys: str) -> None: ...
 
     def press(self, key: str) -> None: ...
@@ -538,6 +540,35 @@ class X11Input:
         count: int = 1,
         allow_wechat_window_change: bool = False,
     ) -> None:
+        self._click_button(
+            x,
+            y,
+            button=1,
+            count=count,
+            allow_wechat_window_change=allow_wechat_window_change,
+        )
+
+    def right_click(self, x: int, y: int) -> None:
+        """Open a visible WeChat context menu with a verified button-3 click."""
+
+        self._click_button(
+            x,
+            y,
+            button=3,
+            count=1,
+            # A Qt context menu may be represented as another WeChat top-level.
+            allow_wechat_window_change=True,
+        )
+
+    def _click_button(
+        self,
+        x: int,
+        y: int,
+        *,
+        button: int,
+        count: int,
+        allow_wechat_window_change: bool,
+    ) -> None:
         self.focus_wechat()
         logical_x, logical_y = int(x), int(y)
         event_x, event_y = self._to_x11_point(logical_x, logical_y)
@@ -557,8 +588,8 @@ class X11Input:
         if self.active_window() != self.find_wechat_window():
             raise ControlNotFound("WeChat lost focus before click; input was cancelled")
         for _ in range(count):
-            self.xtst.XTestFakeButtonEvent(self.display, 1, 1, 0)
-            self.xtst.XTestFakeButtonEvent(self.display, 1, 0, 0)
+            self.xtst.XTestFakeButtonEvent(self.display, button, 1, 0)
+            self.xtst.XTestFakeButtonEvent(self.display, button, 0, 0)
             self.x11.XFlush(self.display)
             time.sleep(self.event_delay)
         if self.active_window() != self.find_wechat_window():
@@ -605,6 +636,92 @@ class X11Input:
             self.xtst.XTestFakeKeyEvent(self.display, code, 0, 0)
         self.x11.XFlush(self.display)
         time.sleep(self.event_delay)
+
+    def close_active_member_card(self) -> bool:
+        """Close WeChat's verified WebView member card with its visible X.
+
+        Internal enterprise groups open ``查看成员`` in a WeChatAppEx X11
+        top-level that publishes neither WM_CLASS nor AT-SPI controls. Escape
+        is ignored. Verification therefore requires its exact title, helper
+        process name, containment inside the main WeChat window and bounded
+        dialog geometry before a normal XTest pointer click is emitted.
+        """
+
+        window = self.active_window()
+        main = self.find_wechat_window()
+        if window is None or window == main:
+            return False
+        title = self._window_text_property(window, "_NET_WM_NAME")
+        pids = self._window_list_property(window, "_NET_WM_PID", length=1)
+        if title not in {"查看成员", "View Members"} or len(pids) != 1:
+            return False
+        try:
+            with open(f"/proc/{pids[0]}/comm", encoding="utf-8") as process_name:
+                executable = process_name.read().strip().casefold()
+        except OSError:
+            return False
+        if executable != "wechatappex":
+            return False
+        bounds = self._window_geometry(window)
+        main_bounds = self._window_geometry(main)
+        if not (
+            240 <= bounds.width <= 720
+            and 220 <= bounds.height <= 760
+            and main_bounds.x <= bounds.x < bounds.right <= main_bounds.right
+            and main_bounds.y <= bounds.y < bounds.bottom <= main_bounds.bottom
+        ):
+            return False
+        close_x = bounds.right - min(18, max(10, bounds.width // 20))
+        close_y = bounds.y + min(20, max(10, bounds.height // 20))
+        self.xtst.XTestFakeMotionEvent(self.display, -1, close_x, close_y, 0)
+        self.x11.XFlush(self.display)
+        time.sleep(self.event_delay)
+        pointer_x, pointer_y = self._pointer_position()
+        if abs(pointer_x - close_x) > 3 or abs(pointer_y - close_y) > 3:
+            raise ControlNotFound("member-card close pointer verification failed")
+        if self.active_window() != window:
+            raise ControlNotFound("member card lost focus before its close click")
+        self.xtst.XTestFakeButtonEvent(self.display, 1, 1, 0)
+        self.xtst.XTestFakeButtonEvent(self.display, 1, 0, 0)
+        self.x11.XFlush(self.display)
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            if self.active_window() != window:
+                return True
+            time.sleep(0.05)
+        raise ControlNotFound("verified member card did not close")
+
+    def _window_text_property(self, window: int, name: str) -> str:
+        atom = self.x11.XInternAtom(self.display, name.encode("ascii"), 1)
+        if not atom:
+            return ""
+        actual_type = ctypes.c_ulong()
+        actual_format = ctypes.c_int()
+        item_count = ctypes.c_ulong()
+        remaining = ctypes.c_ulong()
+        value = ctypes.POINTER(ctypes.c_ubyte)()
+        status = self.x11.XGetWindowProperty(
+            self.display,
+            window,
+            atom,
+            0,
+            1024,
+            0,
+            0,
+            ctypes.byref(actual_type),
+            ctypes.byref(actual_format),
+            ctypes.byref(item_count),
+            ctypes.byref(remaining),
+            ctypes.byref(value),
+        )
+        if status != 0 or not value or actual_format.value != 8:
+            if value:
+                self.x11.XFree(value)
+            return ""
+        try:
+            return ctypes.string_at(value, item_count.value).decode("utf-8", "replace")
+        finally:
+            self.x11.XFree(value)
 
     def _keycode(self, key: str) -> int:
         symbol = self._KEY_NAMES.get(key.casefold(), key)

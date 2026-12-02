@@ -31,6 +31,15 @@ elif [[ -n "${BOWXT_AGENT_PLUGIN_HOST_DIR:-}" ]]; then
 else
   plugin_host_dir=""
 fi
+secretary_plugin_host_dir=${BOWXT_SECRETARY_PLUGIN_HOST_DIR:-$project_dir/../bowxt-secretary}
+if [[ -f "$secretary_plugin_host_dir/bowxt-agent.json" ]]; then
+  secretary_plugin_host_dir=$(cd -- "$secretary_plugin_host_dir" && pwd)
+elif [[ -n "${BOWXT_SECRETARY_PLUGIN_HOST_DIR:-}" ]]; then
+  echo "BOWXT_SECRETARY_PLUGIN_HOST_DIR does not contain bowxt-agent.json: $secretary_plugin_host_dir" >&2
+  exit 2
+else
+  secretary_plugin_host_dir=""
+fi
 
 docker_run() {
   if docker info >/dev/null 2>&1; then
@@ -79,16 +88,22 @@ case "${1:-help}" in
       current_poll=$(docker_run inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$container_name" | sed -n 's/^BOWXT_POLL_GAP=//p')
       current_action=$(docker_run inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$container_name" | sed -n 's/^BOWXT_ACTION_DELAY=//p')
       current_mode=$(docker_run inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$container_name" | sed -n 's/^BOWXT_SYNC_MODE=//p')
+      current_database_keys=$(docker_run inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$container_name" | sed -n 's/^BOWXT_DATABASE_KEYS=//p')
+      current_auto_enter=$(docker_run inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$container_name" | sed -n 's/^BOWXT_AUTO_ENTER_WECHAT=//p')
       current_sender=$(docker_run inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$container_name" | sed -n 's/^BOWXT_UIA_SENDER=//p')
       current_my_names=$(docker_run inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$container_name" | sed -n 's/^BOWXT_MY_NAMES=//p')
       current_plugin=$(docker_run inspect -f '{{range .Mounts}}{{if eq .Destination "/opt/bowxt-agents/kjfwd-bot"}}{{.Source}}{{end}}{{end}}' "$container_name")
+      current_secretary_plugin=$(docker_run inspect -f '{{range .Mounts}}{{if eq .Destination "/opt/bowxt-agents/bowxt-secretary"}}{{.Source}}{{end}}{{end}}' "$container_name")
       if [[ "$current_image" != "$desired_image" || "$current_scope" != "$vnc_scope" \
         || "$current_poll" != "${BOWXT_POLL_GAP:-1.5}" \
         || "$current_action" != "${BOWXT_ACTION_DELAY:-0.12}" \
-        || "$current_mode" != "${BOWXT_SYNC_MODE:-polling}" \
+        || "$current_mode" != "${BOWXT_SYNC_MODE:-database}" \
+        || "$current_database_keys" != "${BOWXT_DATABASE_KEYS:-/home/wechat/.local/share/bowxt/database-keys.json}" \
+        || "$current_auto_enter" != "${BOWXT_AUTO_ENTER_WECHAT:-1}" \
         || "$current_sender" != "${BOWXT_UIA_SENDER:-1}" \
         || "$current_my_names" != "${BOWXT_MY_NAMES:-}" \
-        || "$current_plugin" != "$plugin_host_dir" ]]; then
+        || "$current_plugin" != "$plugin_host_dir" \
+        || "$current_secretary_plugin" != "$secretary_plugin_host_dir" ]]; then
         echo "replacing container to apply image/display mode (login volume is preserved)"
         docker_run rm -f "$container_name" >/dev/null
       else
@@ -100,6 +115,9 @@ case "${1:-help}" in
       plugin_args=(--env BOWXT_AGENT_PLUGIN_DIRS=/opt/bowxt-agents:/home/wechat/.local/share/bowxt/plugins)
       if [[ -n "$plugin_host_dir" ]]; then
         plugin_args+=(--volume "$plugin_host_dir:/opt/bowxt-agents/kjfwd-bot:ro,z")
+      fi
+      if [[ -n "$secretary_plugin_host_dir" ]]; then
+        plugin_args+=(--volume "$secretary_plugin_host_dir:/opt/bowxt-agents/bowxt-secretary:ro,z")
       fi
       docker_run run -d \
         --name "$container_name" \
@@ -120,7 +138,9 @@ case "${1:-help}" in
         --env VNC_SCOPE="$vnc_scope" \
         --env BOWXT_POLL_GAP="${BOWXT_POLL_GAP:-1.5}" \
         --env BOWXT_ACTION_DELAY="${BOWXT_ACTION_DELAY:-0.12}" \
-        --env BOWXT_SYNC_MODE="${BOWXT_SYNC_MODE:-polling}" \
+        --env BOWXT_SYNC_MODE="${BOWXT_SYNC_MODE:-database}" \
+        --env BOWXT_DATABASE_KEYS="${BOWXT_DATABASE_KEYS:-/home/wechat/.local/share/bowxt/database-keys.json}" \
+        --env BOWXT_AUTO_ENTER_WECHAT="${BOWXT_AUTO_ENTER_WECHAT:-1}" \
         --env BOWXT_UIA_SENDER="${BOWXT_UIA_SENDER:-1}" \
         --env BOWXT_MY_NAMES="${BOWXT_MY_NAMES:-}" \
         "${plugin_args[@]}" \
@@ -140,6 +160,11 @@ case "${1:-help}" in
     else
       echo "Agent plugin: none (set BOWXT_AGENT_PLUGIN_HOST_DIR to install one)"
     fi
+    if [[ -n "$secretary_plugin_host_dir" ]]; then
+      echo "Secretary plugin: $secretary_plugin_host_dir"
+    else
+      echo "Secretary plugin: none (set BOWXT_SECRETARY_PLUGIN_HOST_DIR to install one)"
+    fi
     ;;
   open)
     xdg-open "http://127.0.0.1:${WEB_PORT:-8787}/" >/dev/null 2>&1 &
@@ -154,12 +179,31 @@ case "${1:-help}" in
     docker_run logs -f --tail=160 "$container_name"
     ;;
   unit)
-    docker_run exec -u wechat "$container_name" env PYTHONPATH=/opt/bowxt/src \
+    docker_run exec -u wechat "$container_name" env \
+      BOWXT_AGENT_PLUGIN_DIRS=/tmp/bowxt-test-no-plugins \
+      PYTHONPATH=/opt/bowxt/src \
       python3 -m unittest discover -s /opt/bowxt/tests -v
     ;;
   doctor)
     docker_run exec -u wechat "$container_name" /usr/local/bin/bowxt-session \
       /opt/bowxt-venv/bin/bowxt doctor --tree
+    ;;
+  database-config)
+    [[ -f "${2:-}" && -r "${2:-}" ]] || { echo "usage: ./manage.sh database-config PRIVATE_JSON [--replace]" >&2; exit 2; }
+    [[ -z "${3:-}" || "${3:-}" == --replace ]] || { echo "only --replace is supported" >&2; exit 2; }
+    config_mode=$(stat -c '%a' -- "$2")
+    if (( (8#$config_mode & 077) != 0 )); then
+      echo "Key source must be private: chmod 600 your-key-file.json" >&2
+      exit 2
+    fi
+    config_args=()
+    [[ "${3:-}" != --replace ]] || config_args+=(--replace)
+    # Keys travel only through stdin, never argv, environment, Docker build
+    # context, or a world-readable temporary file. Do not enable shell tracing.
+    docker_run exec -i -u wechat "$container_name" \
+      /opt/bowxt-venv/bin/bowxt database-config \
+      --output "${BOWXT_DATABASE_KEYS:-/home/wechat/.local/share/bowxt/database-keys.json}" \
+      "${config_args[@]}" < "$2"
     ;;
   ready)
     docker_run exec -u wechat "$container_name" /usr/local/bin/bowxt-session \
@@ -203,6 +247,7 @@ Usage: ./manage.sh COMMAND
   logs         follow service logs
   unit         run bowxt unit tests in the container
   doctor       inspect the live WeChat AT-SPI tree (redacted)
+  database-config PRIVATE_JSON [--replace] verify and privately install database keys
   ready        check whether the logged-in main UI is ready
   input-method show the active fcitx5 input method and environment
   add-chat     add a persistent monitored chat: NAME [contact|group|unknown]

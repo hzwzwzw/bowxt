@@ -16,6 +16,7 @@ const state = {
   plugins: [],
   agents: [],
   activeCustomPanel: null,
+  activeScheduleAgent: null,
 };
 
 const el = (id) => document.getElementById(id);
@@ -65,17 +66,33 @@ function localDateTimeValue(date = new Date()) {
   return local.toISOString().slice(0, 19);
 }
 
+function compareMessagesForDisplay(a, b) {
+  // Durable seq is an ingestion cursor, not necessarily the original chat
+  // position: a message recovered from an older viewport receives a newer
+  // seq. Use Bowxt's reception clock for conversation order while continuing
+  // to render only WeChat's timestamp as the visible time label.
+  const timeValue = (message) => {
+    const parsed = Date.parse(message.received_at || message.observed_at || "");
+    return Number.isNaN(parsed) ? Number.MAX_SAFE_INTEGER : parsed;
+  };
+  const aTime = timeValue(a);
+  const bTime = timeValue(b);
+  if (aTime !== bTime) return aTime - bTime;
+  const aSeq = typeof a.seq === "number" ? a.seq : Number.MAX_SAFE_INTEGER;
+  const bSeq = typeof b.seq === "number" ? b.seq : Number.MAX_SAFE_INTEGER;
+  // Exact reception-time ties only arise from reconciliation/manual recovery.
+  // Put the later recovered seq first so it can be restored immediately before
+  // the row whose time it inherited.
+  return bSeq - aSeq;
+}
+
 function upsertMessage(message) {
   if (!state.messages.has(message.chat_id)) state.messages.set(message.chat_id, []);
   const values = state.messages.get(message.chat_id);
   const index = values.findIndex((item) => item.seq === message.seq || item.message_id === message.message_id || (message.client_id && item.client_id === message.client_id));
   if (index >= 0) values[index] = { ...values[index], ...message };
   else values.push(message);
-  values.sort((a, b) => {
-    const aSeq = typeof a.seq === "number" ? a.seq : Number.MAX_SAFE_INTEGER;
-    const bSeq = typeof b.seq === "number" ? b.seq : Number.MAX_SAFE_INTEGER;
-    return aSeq - bSeq;
-  });
+  values.sort(compareMessagesForDisplay);
   return index < 0;
 }
 
@@ -92,17 +109,18 @@ function renderChats() {
   list.replaceChildren();
   const sorted = [...state.chats].sort((a, b) => String(b.last_message_at || b.created_at).localeCompare(String(a.last_message_at || a.created_at)));
   for (const chat of sorted) {
+    const chatLabel = chat.display_name || chat.name;
     const cached = state.messages.get(chat.id) || [];
     const latest = cached[cached.length - 1];
     const button = document.createElement("button");
     button.className = `chat-item${chat.id === state.activeChatId && state.view === "chat" ? " active" : ""}`;
     button.type = "button";
-    button.setAttribute("aria-label", `${chat.name}${state.unreadChats.has(chat.id) ? "，有新消息" : ""}`);
+    button.setAttribute("aria-label", `${chatLabel}${state.unreadChats.has(chat.id) ? "，有新消息" : ""}`);
     button.addEventListener("click", () => selectChat(chat.id));
 
     const avatar = document.createElement("div");
     avatar.className = "avatar";
-    avatar.textContent = [...chat.name][0] || "微";
+    avatar.textContent = [...chatLabel][0] || "微";
     const avatarWrap = document.createElement("div");
     avatarWrap.className = "avatar-wrap";
     avatarWrap.append(avatar);
@@ -119,7 +137,7 @@ function renderChats() {
     top.className = "chat-name-row";
     const name = document.createElement("div");
     name.className = "chat-name";
-    name.textContent = chat.name;
+    name.textContent = chatLabel;
     if (chat.source === "simulation") {
       const badge = document.createElement("span");
       badge.className = "simulation-badge";
@@ -129,7 +147,9 @@ function renderChats() {
     }
     const time = document.createElement("div");
     time.className = "chat-time";
-    time.textContent = formatTime(latest?.timestamp || latest?.observed_at || chat.last_message_at);
+    // Visible times must come from WeChat itself. received_at is deliberately
+    // reserved for backend ordering and Agent context.
+    time.textContent = latest?.timestamp ? formatTime(latest.timestamp) : "";
     const preview = document.createElement("div");
     preview.className = "chat-preview";
     preview.textContent = chat.last_error ? `暂停：${chat.last_error}` : (latest?.message_type === "image" ? "[图片]" : (latest?.content || typeLabel(chat.chat_type)));
@@ -152,15 +172,16 @@ function renderConversationMeta(chat) {
     el("chat-meta").textContent = "消息通过可见微信界面安全收发";
     return;
   }
-  el("chat-title").textContent = chat.name;
+  el("chat-title").textContent = chat.display_name || chat.name;
   if (chat.source === "simulation") {
     el("chat-meta").textContent = `模拟${typeLabel(chat.chat_type)} · 本地调试，不操作微信`;
     return;
   }
   const mode = state.status?.mode || (state.status?.paused ? "paused" : "polling");
-  const activeLabel = mode === "paused" ? "已暂停" : mode === "unread" ? "新消息唤醒" : "持续轮询";
+  const activeLabel = mode === "paused" ? "已暂停" : mode === "database" ? "数据库同步" : mode === "unread" ? "新消息唤醒" : "持续轮询";
   const syncLabel = !state.status?.wechat_connected ? "等待微信连接" : (chat.last_error ? "同步遇到问题" : activeLabel);
-  el("chat-meta").textContent = `${typeLabel(chat.chat_type)} · ${syncLabel}`;
+  const domainLabel = chat.domain === "wecom" ? "企业微信" : "微信";
+  el("chat-meta").textContent = `${domainLabel}${typeLabel(chat.chat_type)} · ${syncLabel}`;
 }
 
 function renderMessages({ forceBottom = false, preserveHeight = null } = {}) {
@@ -305,7 +326,7 @@ function agentStateLabel(value) {
 function policySummary(instance, capability) {
   const policy = instance.permissions?.[capability] || { mode: "all" };
   const matches = instance.access?.[capability] || [];
-  const names = matches.slice(0, 3).map((chat) => chat.name).join("、");
+  const names = matches.slice(0, 3).map((chat) => chat.display_name || chat.name).join("、");
   const suffix = matches.length > 3 ? ` 等 ${matches.length} 个` : (names || "无匹配会话");
   if (policy.mode === "all") return `所有会话（当前 ${matches.length} 个）`;
   if (policy.mode === "selected") return `指定：${suffix}`;
@@ -359,7 +380,7 @@ function renderAgents() {
     if (claimed.length) {
       for (const chat of claimed) {
         const chip = document.createElement("span");
-        chip.textContent = chat.name;
+        chip.textContent = `${chat.display_name || chat.name}${chat.domain === "wecom" ? " · 企业微信" : ""}`;
         chip.title = `会话 ID ${chat.id}`;
         claimValue.append(chip);
       }
@@ -393,7 +414,47 @@ function renderAgents() {
     logs.type = "button";
     logs.textContent = "查看日志";
     logs.addEventListener("click", () => openAgentLogs(instance));
-    actions.append(start, restart, configure, logs);
+    const schedules = document.createElement("button");
+    const schedulableTasks = (instance.plugin?.tasks || []).filter((task) => task.schedulable !== false);
+    schedules.type = "button";
+    schedules.textContent = `定时任务${instance.schedules?.length ? ` ${instance.schedules.length}` : ""}`;
+    schedules.disabled = !schedulableTasks.length;
+    schedules.addEventListener("click", () => openScheduleDialog(instance));
+    actions.append(start, restart, configure, schedules, logs);
+    for (const task of (instance.plugin?.tasks || []).filter((item) => item.ui_action)) {
+      const action = document.createElement("button");
+      action.type = "button";
+      action.className = "panel-action";
+      action.textContent = task.name || task.id;
+      action.title = task.description || "立即运行 Agent 操作";
+      action.addEventListener("click", async () => {
+        if (task.confirm && !window.confirm(task.confirm)) return;
+        const original = action.textContent;
+        action.disabled = true;
+        action.textContent = "正在启动…";
+        try {
+          await api("/api/agent/tasks/run", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ agent: instance.id, task_name: task.id, payload: {} }),
+          });
+          action.textContent = "等待扫码";
+          await refreshAgents();
+          if (task.panel_id) {
+            const current = state.agents.find((item) => item.id === instance.id) || instance;
+            const panel = (current.panels || []).find((item) => item.id === task.panel_id) || {
+              id: task.panel_id, title: task.name || task.id,
+            };
+            await openCustomPanel(current, panel);
+          }
+        } catch (error) {
+          action.textContent = `失败：${error.message}`;
+        } finally {
+          setTimeout(() => { action.disabled = false; action.textContent = original; }, 1600);
+        }
+      });
+      actions.append(action);
+    }
     for (const panel of instance.panels || []) {
       const custom = document.createElement("button");
       custom.type = "button";
@@ -406,6 +467,92 @@ function renderAgents() {
     card.append(heading, description, meta, scope, actions);
     agentList.append(card);
   }
+}
+
+function scheduleAgent() {
+  return state.agents.find((item) => item.id === state.activeScheduleAgent);
+}
+
+function renderScheduleList() {
+  const root = el("agent-schedule-list");
+  root.replaceChildren();
+  const instance = scheduleAgent();
+  const schedules = instance?.schedules || [];
+  if (!schedules.length) {
+    const empty = document.createElement("div");
+    empty.className = "custom-panel-empty";
+    empty.textContent = "尚未配置定时任务";
+    root.append(empty);
+    return;
+  }
+  for (const schedule of schedules) {
+    const row = document.createElement("section");
+    row.className = "schedule-item";
+    const copy = document.createElement("div");
+    const title = document.createElement("strong");
+    title.textContent = schedule.name;
+    const meta = document.createElement("p");
+    meta.textContent = `${schedule.enabled ? "已启用" : "已暂停"} · 每天 ${String(schedule.hour).padStart(2, "0")}:${String(schedule.minute).padStart(2, "0")} · ${schedule.timezone}`;
+    copy.append(title, meta);
+    const actions = document.createElement("div");
+    actions.className = "schedule-item-actions";
+    const run = document.createElement("button");
+    run.type = "button";
+    run.textContent = "立即运行";
+    run.addEventListener("click", async () => {
+      run.disabled = true;
+      try {
+        await api(`/api/agent/schedules/${encodeURIComponent(schedule.id)}/run`, {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+        });
+        run.textContent = "已入队";
+        await refreshAgents();
+      } catch (error) { run.textContent = `失败：${error.message}`; }
+    });
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.textContent = schedule.enabled ? "暂停" : "启用";
+    toggle.addEventListener("click", async () => {
+      await api(`/api/agent/schedules/${encodeURIComponent(schedule.id)}`, {
+        method: "PATCH", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: !schedule.enabled }),
+      });
+      await refreshAgents();
+      renderScheduleList();
+    });
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.textContent = "删除";
+    remove.addEventListener("click", async () => {
+      if (!window.confirm(`删除定时任务“${schedule.name}”？已生成的运行记录会保留。`)) return;
+      await api(`/api/agent/schedules/${encodeURIComponent(schedule.id)}`, { method: "DELETE" });
+      await refreshAgents();
+      renderScheduleList();
+    });
+    actions.append(run, toggle, remove);
+    row.append(copy, actions);
+    root.append(row);
+  }
+}
+
+function openScheduleDialog(instance) {
+  state.activeScheduleAgent = instance.id;
+  el("agent-schedule-title").textContent = `${instance.name} · 定时任务`;
+  const tasks = el("agent-schedule-task");
+  tasks.replaceChildren();
+  const schedulableTasks = (instance.plugin?.tasks || []).filter((task) => task.schedulable !== false);
+  for (const task of schedulableTasks) {
+    tasks.append(new Option(task.name || task.id, task.id));
+  }
+  const selected = schedulableTasks[0];
+  el("agent-schedule-name").value = selected ? `每天${selected.name || selected.id}` : "";
+  el("agent-schedule-time").value = "22:30";
+  el("agent-schedule-timezone").value = "Asia/Shanghai";
+  el("agent-schedule-payload").value = "{}";
+  el("agent-schedule-enabled").checked = true;
+  el("agent-schedule-error").textContent = "";
+  renderScheduleList();
+  el("agent-schedule-dialog").showModal();
 }
 
 function panelHeading(node) {
@@ -442,6 +589,14 @@ function renderPanelNode(node) {
     value.className = "panel-node-value";
     value.textContent = node.value;
     root.append(value);
+  }
+  if (node.image?.data_url) {
+    const image = document.createElement("img");
+    image.className = "panel-node-image";
+    image.src = node.image.data_url;
+    image.alt = node.image.alt || "Agent 面板图片";
+    image.loading = "eager";
+    root.append(image);
   }
   if (children.length) {
     const nested = document.createElement("div");
@@ -650,25 +805,27 @@ function updateStatus(status) {
   const connected = Boolean(status.wechat_connected);
   const mode = status.mode || (status.paused ? "paused" : "polling");
   const paused = mode === "paused";
-  el("status-dot").className = paused ? "paused" : (connected ? "online" : "offline");
+  const databaseMode = mode === "database";
+  el("status-dot").className = paused ? "paused" : ((databaseMode ? status.database_connected : connected) ? "online" : "offline");
   const statusText = el("status-text");
   statusText.textContent = paused
     ? (status.active_chat ? "当前操作结束后暂停" : "已暂停所有微信操作")
-    : connected
+    : databaseMode ? (status.database_connected ? "数据库已连接，每 15 秒同步" : "数据库读取失败，请查看日志") : connected
       ? (status.active_chat ? `正在读取 ${status.active_chat}` : (mode === "unread" ? "等待微信新消息" : "微信已连接，持续轮询"))
       : "微信未连接，模拟会话可用";
   statusText.title = status.last_error || "";
   if (document.activeElement !== syncMode) syncMode.value = mode;
-  el("poll-gap-label").textContent = mode === "unread" ? "红点检查间隔" : "轮询间隔";
+  el("poll-gap-label").textContent = databaseMode ? "数据库读取间隔（固定 15 秒）" : mode === "unread" ? "红点检查间隔" : "轮询间隔";
+  pollGap.disabled = databaseMode;
   el("mode-help").textContent = mode === "unread"
     ? "仅在侧边栏出现未读标记时切换会话；当前会话只读不跳转。"
-    : mode === "paused" ? "暂停后不读取、切换或发送消息。" : "轮询模式会依次打开所有已监听会话。";
+    : databaseMode ? "直接读取本地数据库；发送仍通过微信界面操作。" : mode === "paused" ? "暂停后不读取、切换或发送消息。" : "轮询模式会依次打开所有已监听会话。";
   input.disabled = paused;
   sendButton.disabled = paused;
   simulateReceive.disabled = paused;
   el("queue-depth").textContent = `队列 ${status.queue_depth || 0}`;
   if (document.activeElement !== pollGap) pollGap.value = String(status.poll_gap || 1.5);
-  pollGapValue.textContent = `${Number(status.poll_gap || pollGap.value).toFixed(1)} 秒`;
+  pollGapValue.textContent = databaseMode ? "15 秒" : `${Number(status.poll_gap || pollGap.value).toFixed(1)} 秒`;
   if (document.activeElement !== actionDelay) actionDelay.value = String(status.action_delay || 0.12);
   actionDelayValue.textContent = `${Math.round(Number(status.action_delay || actionDelay.value) * 1000)} ms`;
   const timing = status.last_send_timings;
@@ -687,7 +844,7 @@ function processMessage(message, { markUnread = true } = {}) {
     state.unreadChats.add(message.chat_id);
   }
   const chat = state.chats.find((item) => item.id === message.chat_id);
-  if (chat) chat.last_message_at = message.timestamp || message.observed_at;
+  if (chat) chat.last_message_at = message.received_at || message.observed_at;
   renderChats();
   if (state.view === "chat" && state.activeChatId === message.chat_id) renderMessages();
 }
@@ -721,6 +878,25 @@ async function refreshLoadedChats() {
   if (state.view === "chat" && state.activeChatId !== null) renderMessages();
 }
 
+async function refreshChatList() {
+  const data = await api("/api/chats");
+  const validIds = new Set(data.chats.map((chat) => chat.id));
+  state.chats = data.chats;
+  for (const chatId of [...state.messages.keys()]) {
+    if (!validIds.has(chatId)) state.messages.delete(chatId);
+  }
+  state.unreadChats = new Set(
+    [...state.unreadChats].filter((chatId) => validIds.has(chatId)),
+  );
+  if (state.activeChatId !== null && !validIds.has(state.activeChatId)) {
+    state.activeChatId = null;
+    state.loadedChats.clear();
+    if (state.chats.length) await selectChat(state.chats[0].id);
+  } else {
+    renderChats();
+  }
+}
+
 async function load() {
   const [chatData, status, logData, streamHead, pluginData, agentData] = await Promise.all([
     api("/api/chats"),
@@ -747,10 +923,13 @@ async function load() {
   if (state.chats.length) await selectChat(state.chats[0].id);
 
   const events = new EventSource("/api/events");
-  events.onopen = () => {
-    Promise.all([syncDurableMessages(), syncDurableLogs(), refreshLoadedChats()]).catch((error) => {
+  events.onopen = async () => {
+    try {
+      await refreshChatList();
+      await Promise.all([syncDurableMessages(), syncDurableLogs(), refreshLoadedChats()]);
+    } catch (error) {
       el("status-text").textContent = `补拉失败：${error.message}`;
-    });
+    }
   };
   events.onmessage = ({ data }) => {
     const event = JSON.parse(data);
@@ -818,6 +997,7 @@ composer.addEventListener("submit", async (event) => {
     content: text,
     direction: "outgoing",
     timestamp: now,
+    received_at: now,
     observed_at: now,
     delivery_status: "pending",
     delivery_error: null,
@@ -922,14 +1102,19 @@ const dialog = el("chat-dialog");
 
 function updateChatDialogMode() {
   const simulated = el("new-chat-source").value === "simulation";
+  const enterprise = el("new-chat-source").value === "wecom";
   const unknown = el("new-chat-unknown");
   unknown.disabled = simulated;
   if (simulated && el("new-chat-type").value === "unknown") {
     el("new-chat-type").value = "contact";
   }
+  el("new-chat-organization-field").hidden = !enterprise;
+  el("new-chat-organization").required = enterprise;
   el("chat-dialog-help").textContent = simulated
     ? "本地模拟会话不依赖微信登录，可用于触发和观察 Agent"
-    : "名称必须与微信中的联系人或群聊完全一致";
+    : enterprise
+      ? "填写部门和部门内显示的会话名称；Bowxt 会走两级会话列表"
+      : "名称必须与普通微信中的联系人或群聊完全一致";
   el("create-chat-submit").textContent = simulated ? "创建模拟会话" : "开始监听";
 }
 
@@ -944,11 +1129,23 @@ el("new-chat-source").addEventListener("change", updateChatDialogMode);
 el("chat-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   try {
-    const simulated = el("new-chat-source").value === "simulation";
+    const source = el("new-chat-source").value;
+    const simulated = source === "simulation";
+    const payload = {
+      name: el("new-chat-name").value,
+      chat_type: el("new-chat-type").value,
+    };
+    if (source === "wecom") {
+      payload.domain = "wecom";
+      payload.display_name = el("new-chat-name").value;
+      payload.organization = el("new-chat-organization").value;
+    } else if (!simulated) {
+      payload.domain = "wechat";
+    }
     const data = await api(simulated ? "/api/simulated-chats" : "/api/chats", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: el("new-chat-name").value, chat_type: el("new-chat-type").value }),
+      body: JSON.stringify(payload),
     });
     const index = state.chats.findIndex((item) => item.id === data.chat.id);
     if (index >= 0) state.chats[index] = data.chat;
@@ -981,7 +1178,7 @@ function openSimulationDialog() {
   const isGroup = chat.chat_type === "group";
   el("simulation-sender-fields").hidden = !isGroup;
   el("simulation-sender").required = isGroup;
-  el("simulation-chat-label").textContent = `${chat.name} · 消息会进入正常 Agent 投递链路，不操作微信`;
+  el("simulation-chat-label").textContent = `${chat.display_name || chat.name} · 消息会进入正常 Agent 投递链路，不操作微信`;
   updateSimulationMessageType();
   simulationDialog.showModal();
   (isGroup ? el("simulation-sender") : el("simulation-text")).focus();
@@ -1231,5 +1428,41 @@ el("agent-form").addEventListener("submit", async (event) => {
 });
 
 el("close-agent-log-dialog").addEventListener("click", () => el("agent-log-dialog").close());
+el("close-agent-schedule-dialog").addEventListener("click", () => el("agent-schedule-dialog").close());
+el("agent-schedule-task").addEventListener("change", () => {
+  const instance = scheduleAgent();
+  const task = (instance?.plugin?.tasks || []).find((item) => item.id === el("agent-schedule-task").value);
+  if (task) el("agent-schedule-name").value = `每天${task.name || task.id}`;
+});
+el("agent-schedule-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const error = el("agent-schedule-error");
+  error.textContent = "";
+  let payload;
+  try {
+    payload = JSON.parse(el("agent-schedule-payload").value || "{}");
+    if (!payload || Array.isArray(payload) || typeof payload !== "object") throw new Error("必须是 JSON 对象");
+  } catch (exc) {
+    error.textContent = `固定参数无效：${exc.message}`;
+    return;
+  }
+  const [hour, minute] = el("agent-schedule-time").value.split(":").map(Number);
+  try {
+    await api("/api/agent/schedules", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        agent: state.activeScheduleAgent,
+        task_name: el("agent-schedule-task").value,
+        name: el("agent-schedule-name").value.trim(),
+        timezone: el("agent-schedule-timezone").value.trim(),
+        hour, minute, payload, enabled: el("agent-schedule-enabled").checked,
+      }),
+    });
+    await refreshAgents();
+    renderScheduleList();
+  } catch (exc) {
+    error.textContent = exc.message;
+  }
+});
 
 load().catch((error) => { updateStatus({ wechat_connected: false, last_error: error.message }); });

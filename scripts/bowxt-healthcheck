@@ -1,9 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+port_is_listening() {
+  local port_hex
+  printf -v port_hex '%04X' "$1"
+  awk -v endpoint=":${port_hex}" '
+    $2 ~ endpoint "$" && $4 == "0A" { found = 1 }
+    END { exit(found ? 0 : 1) }
+  ' /proc/net/tcp /proc/net/tcp6
+}
+
 xdpyinfo -display "${DISPLAY:-:1}" >/dev/null 2>&1
-bash -c '</dev/tcp/127.0.0.1/5900' 2>/dev/null
-bash -c '</dev/tcp/127.0.0.1/6080' 2>/dev/null
-bash -c '</dev/tcp/127.0.0.1/8787' 2>/dev/null
+port_is_listening 5900
+port_is_listening 6080
+/opt/bowxt-venv/bin/python - <<'PY'
+from urllib.request import urlopen
+
+with urlopen("http://127.0.0.1:8787/api/status", timeout=2) as response:
+    if response.status != 200:
+        raise SystemExit(1)
+    response.read(1)
+PY
 pgrep -x wechat >/dev/null
 pgrep -x fcitx5 >/dev/null
